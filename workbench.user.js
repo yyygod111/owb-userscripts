@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.53
+// @version      1.14.54
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -15,11 +15,30 @@
 // @grant        GM_getValue
 // @grant        GM_registerMenuCommand
 // @grant        GM_xmlhttpRequest
+// 没有 @connect 时篡改猴会拦掉跨域请求 → 更新检查永远失败（这就是「不校验版本」的根因）
+// @connect      owb-userscript.app.workbuddy.host
+// @connect      gcore.jsdelivr.net
+// @connect      fastly.jsdelivr.net
+// @connect      cdn.jsdelivr.net
+// @connect      raw.githubusercontent.com
+// @connect      127.0.0.1
+// @connect      10.20.2.61
 // @run-at       document-end
 // ==/UserScript==
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.54": {
+    "date": "2026-12-10",
+    "summary": "修「不校验版本、不弹更新」：补上篡改猴跨域授权（@connect）、检查改并发、全失败 60 秒重试，并把「忽略此版本」的旧记录一并作废。",
+    "items": [
+      {"tag":"修复","title":"补上跨域授权，更新检查不再被拦","desc":"脚本头的 @grant 里有 GM_xmlhttpRequest，却一直没有对应的 @connect。篡改猴会把这类跨域请求直接拦掉，表现出来就是「从来不检查版本」。现已为托管域名和两个 CDN 节点逐个声明授权。"},
+      {"tag":"修复","title":"油猴请求失败时改走普通请求","desc":"以前只要油猴请求失败就当作「连不上」，整台电脑从此收不到更新。现在失败会再用页面请求重试一次，两条路都断才判定失败。"},
+      {"tag":"优化","title":"三路改并发，谁有新版用谁","desc":"以前一路一路问，CDN 缓存滞后时容易拖慢甚至判错。现在三路同时问，任何一路拿到更高版本就弹提示，最多等 8 秒。"},
+      {"tag":"修复","title":"「稍后更新」的记录不再把自己锁死","desc":"点过「稍后」的电脑，装上那版之后，忽略记录正好等于本地版本，会永久不再检查。现在这类记录会被自动作废。"},
+      {"tag":"优化","title":"全部失败 60 秒后自动重试","desc":"网络抖动导致三路全断时，不再等 5 分钟才下一次，一分钟后再试。"}
+    ]
+  },
   "1.14.53": {
     "date": "2026-12-10",
     "summary": "侧栏入口改成直接克隆门户自己的菜单行，选中态借用门户自己的选中 class —— 灰底、橙字、左侧橙竖条全部由门户 CSS 画出来，和原生的「计划管理」完全一致。",
@@ -272,8 +291,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.53';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.53'; }
+      return v?String(v):'1.14.54';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.54'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -441,6 +460,7 @@ OWB_CHANGELOG_END */
   var INSTALL_WATCH_T=0, INSTALL_WATCH_UNTIL=0;
   /* 本地更新说明：脚本装好后直接展示，不依赖网络；与头部 OWB_CHANGELOG 注释保持一致 */
   var CHANGELOGS={
+    '1.14.54':{"date": "2026-12-10", "summary": "修「不校验版本、不弹更新」：补上篡改猴跨域授权（@connect）、检查改并发、全失败 60 秒重试，并把「忽略此版本」的旧记录一并作废。", "items": [{"tag": "修复", "title": "补上跨域授权，更新检查不再被拦", "desc": "补 @connect：篡改猴不会再拦更新请求，这是「从来不检查版本」的根因。"}, {"tag": "修复", "title": "油猴请求失败时改走普通请求", "desc": "两条路都断才判定失败。"}, {"tag": "优化", "title": "三路改并发，谁有新版用谁", "desc": "任何一路拿到更高版本就弹提示，最多等 8 秒。"}, {"tag": "修复", "title": "「稍后更新」的记录不再把自己锁死", "desc": "忽略记录低于等于本地版本时自动作废。"}, {"tag": "优化", "title": "全部失败 60 秒后自动重试", "desc": "不再死等 5 分钟。"}]},
     '1.14.53':{"date": "2026-12-10", "summary": "侧栏入口改成直接克隆门户自己的菜单行，选中态借用门户自己的选中 class —— 灰底、橙字、左侧橙竖条全部由门户 CSS 画出来，和原生的「计划管理」完全一致。", "items": [{"tag": "修复", "title": "选中态的左侧橙竖条出来了", "desc": "按取数宝后台助手的做法：克隆门户现成的一行当入口，选中时只切换门户自己的选中 class，竖条、灰底、橙字都由门户 CSS 画。"}, {"tag": "修复", "title": "入口缩进与行高和原生对齐", "desc": "克隆行继承原生 class 与内联样式，图标列、文字列、行高、内边距不再靠测量估算。"}, {"tag": "修复", "title": "普通态 hover 用门户原生效果", "desc": "克隆入口不再用内联背景覆盖 hover。"}]},
     '1.14.52':{"date": "2026-12-10", "summary": "按取数宝后台助手的做法改了一批日常使用上的小毛病：切到别的页面自动退出、入口位置固定、记住上次页签和日期、抓取失败能重试。", "items": [{"tag": "修复", "title": "切到别的模块时自动退出", "desc": "以前点了左侧别的菜单，日报工作台还盖在新页面上。现在按地址路径判断：真换了模块就自动收起；翻页只改地址参数时不收起，不会影响抓取。"}, {"tag": "修复", "title": "入口不再上下跳", "desc": "以前入口跟着「参数管理」那一层插，计划中心展开或收起时层级变了，入口就换位置。现在固定贴在侧栏菜单最末尾。"}, {"tag": "优化", "title": "记住上次的页签和日期", "desc": "重新打开回到你上次停的地方，日期也保留，不用每天重新点回昨天。"}, {"tag": "优化", "title": "抓取失败能看懂也能重试", "desc": "失败时直接写清原因，并给一个「重试」按钮，同时显示上次成功的时间；不再是空白或停在旧数据上让人猜。"}, {"tag": "优化", "title": "选中态去掉多余的两道蓝边", "desc": "对照原生的「运行记录」选中样式：只有灰底、橙字和左侧 3px 橙竖条，没有上下蓝边。这一版按原生对齐。"}]},
     '1.14.51':{"date": "2026-12-10", "summary": "更新检查改为多路兜底：GitHub 仓库 CDN、备用 CDN、WorkBuddy 托管三路依次尝试，任一有新版就能收到。", "items": [{"tag": "优化", "title": "更新检查三路兜底", "desc": "以前只认一个地址，那条断了就再也收不到更新。现在依次尝试 jsDelivr 主站、备用节点和 WorkBuddy 托管地址：某一路确实有更高版本就用它，没有就继续问下一路，避免 CDN 缓存滞后把新版本误判成「已是最新」。"}, {"tag": "新增", "title": "脚本已同步到 GitHub 仓库", "desc": "脚本同时发布到公开仓库 yyygod111/owb-userscripts，可通过 gcore.jsdelivr.net 直接下载，不再依赖单一托管。"}]},
@@ -521,11 +541,13 @@ OWB_CHANGELOG_END */
      多路兜底（任一可达即可）：GitHub 仓库走 jsDelivr、备用节点、WorkBuddy 托管。
      也可用油猴菜单「设置更新检查地址」单独覆盖（优先级最高）。 */
   var UPDATE_MIRRORS=[
+    /* WorkBuddy 托管放第一位：它是我们每次发布时同步更新的，没有 CDN 分支缓存，
+       jsDelivr 对 @main 有最长 12 小时的缓存，常把新版误判成「已是最新」。 */
+    'https://owb-userscript.app.workbuddy.host/workbench.user.js?sharecode=AR2FXIOUJM',
     'https://gcore.jsdelivr.net/gh/yyygod111/owb-userscripts@main/workbench.user.js',
-    'https://fastly.jsdelivr.net/gh/yyygod111/owb-userscripts@main/workbench.user.js',
-    'https://owb-userscript.app.workbuddy.host/workbench.user.js?sharecode=AR2FXIOUJM'
+    'https://fastly.jsdelivr.net/gh/yyygod111/owb-userscripts@main/workbench.user.js'
   ];
-  var UPDATE_HOME=UPDATE_MIRRORS[0];
+  var UPDATE_HOME='https://owb-userscript.app.workbuddy.host/workbench.user.js?sharecode=AR2FXIOUJM';
   /* 历史失效地址自愈：早期版本用过本机/局域网的临时分发服务（127.0.0.1:8766、10.20.2.61:8766 等），
      服务停掉后，手填过这些地址的电脑会一直连不上、永远收不到推送。这里直接判定为失效并清掉，回落公网地址。
      只有用户手填的「公网地址」或其他外部地址才继续保留。 */
@@ -587,24 +609,33 @@ OWB_CHANGELOG_END */
        「混合内容 + 跨域」两道一起拦掉，所以优先用油猴自己的跨域请求；
        拿不到再退回 pageFetch（同源地址时仍可用）。 */
     var u=url+(url.indexOf('?')>=0?'&':'?')+'_v='+Date.now();
+    var called=false;
+    function once(v){ if(called) return; called=true; cb(v||{version:'',logs:{}}); }
     function done(text){
       var m=String(text||'').match(/@version\s+([0-9][0-9.]*)/i);
-      cb({ version:m?m[1]:'', logs:parseRemoteChangelog(text) });
+      once({ version:m?m[1]:'', logs:parseRemoteChangelog(text) });
+    }
+    function viaFetch(){
+      try{
+        pageFetch(u,{cache:'no-store'}).then(function(r){ return r.text(); })
+          .then(done).catch(function(){ once({version:'',logs:{}}); });
+      }catch(e){ once({version:'',logs:{}}); }
     }
     try{
       if(typeof GM_xmlhttpRequest==='function'){
         GM_xmlhttpRequest({
-          method:'GET', url:u, timeout:5000,
+          method:'GET', url:u, timeout:6000,
           headers:{'Cache-Control':'no-cache'},
           onload:function(r){ done(r&&r.responseText); },
-          onerror:function(){ cb({version:'',logs:{}}); },
-          ontimeout:function(){ cb({version:'',logs:{}}); }
+          /* 油猴没给 @connect 授权、或对方跨域头缺失时都会走到这里 —— 再试一次普通请求，
+             别把它当成「连不上」，否则一台电脑会永远收不到更新 */
+          onerror:function(){ viaFetch(); },
+          ontimeout:function(){ viaFetch(); }
         });
         return;
       }
     }catch(e){}
-    pageFetch(u,{cache:'no-store'}).then(function(r){ return r.text(); })
-      .then(done).catch(function(){ cb({version:'',logs:{}}); });
+    viaFetch();
   }
   function openUpdatePage(url){
     if(!/^https?:/i.test(url)) return false;
@@ -741,27 +772,47 @@ OWB_CHANGELOG_END */
     if(!list.length){ if(force) toast('没有可用的更新来源地址，请用油猴菜单「设置更新检查地址」填一个'); return; }
     if(!force){
       if(Date.now()-LAST_UPDATE_CHECK<UPDATE_TTL) return;
-      if(storeGet(KEY_UPDATE_IGNORE,'')===VER) return;
+      /* 「忽略此版本」的记录一旦不高于当前版本就作废：
+         以前点了「稍后」的电脑，装上新版后记录正好等于本地版本，会把自己永久锁死。 */
+      try{
+        var ig0=storeGet(KEY_UPDATE_IGNORE,'');
+        if(ig0 && !verGreater(ig0,VER)) storeSet(KEY_UPDATE_IGNORE,'');
+      }catch(e){}
     }
     LAST_UPDATE_CHECK=Date.now();
-    /* 多路兜底：依次尝试候选地址；某一路没有更高版本就继续问下一路
-       （CDN 对分支有缓存延迟，可能暂时还是旧版本，不能因为它就判定"已是最新"） */
-    var i=0, tried=0;
-    function next(){
-      if(i>=list.length){
-        if(force) toast(tried?('已是最新版本 v'+VER):('更新检查失败：'+list.length+' 个地址都连不上，请稍后再试'));
+    /* 多路并发：任何一路拿到更高版本就弹窗；谁最高用谁的。
+       CDN 分支缓存可能还是旧版本，所以不能「第一个能连上就当结论」。 */
+    var best={version:'',logs:null,url:''}, done=0, finished=false, n=list.length;
+    function settle(){
+      if(finished) return; finished=true;
+      var ig=''; try{ ig=storeGet(KEY_UPDATE_IGNORE,''); }catch(e){}
+      if(best.version && verGreater(best.version,VER) && ig!==best.version){
+        showUpdatePopup(best.version,best.url,best.logs);
         return;
       }
-      var url=list[i++];
-      readRemoteVersion(url,function(info){
-        var remote=info&&info.version;
-        if(!remote){ next(); return; }
-        tried++;
-        if(verGreater(remote,VER) && storeGet(KEY_UPDATE_IGNORE,'')!==remote) showUpdatePopup(remote,url,info.logs);
-        else next();
-      });
+      if(force){
+        toast(best.version?('已是最新版本 v'+VER):('更新检查失败：'+n+' 个地址都连不上，请稍后再试'));
+        return;
+      }
+      if(!best.version){
+        /* 全部失败：60 秒后再试一次，不用等下一个 5 分钟 */
+        setTimeout(function(){ LAST_UPDATE_CHECK=0; try{ checkUpdate(false); }catch(e){} }, 60000);
+      }
     }
-    next();
+    for(var i=0;i<n;i++){
+      (function(u){
+        readRemoteVersion(u,function(info){
+          done++;
+          if(info && info.version && (!best.version || verGreater(info.version,best.version))){
+            best.version=info.version; best.logs=info.logs; best.url=u;
+          }
+          if(best.version && verGreater(best.version,VER)){ settle(); return; }
+          if(done>=n) settle();
+        });
+      })(list[i]);
+    }
+    /* 兜底：最慢的请求也不让检查悬着 */
+    setTimeout(settle, 8000);
   }
   /* 脚本刚更新完：本地版本号变了就弹「更新说明」，不走网络，装完马上能看到改了什么 */
   function checkInstalledUpdate(){
