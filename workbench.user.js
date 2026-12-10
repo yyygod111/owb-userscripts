@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.51
+// @version      1.14.52
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -20,6 +20,17 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.52": {
+    "date": "2026-12-10",
+    "summary": "按取数宝后台助手的做法改了一批日常使用上的小毛病：切到别的页面自动退出、入口位置固定、记住上次页签和日期、抓取失败能重试。",
+    "items": [
+      {"tag":"修复","title":"切到别的模块时自动退出","desc":"以前点了左侧别的菜单，日报工作台还盖在新页面上。现在按地址路径判断：真换了模块就自动收起；翻页只改地址参数时不收起，不会影响抓取。"},
+      {"tag":"修复","title":"入口不再上下跳","desc":"以前入口跟着「参数管理」那一层插，计划中心展开或收起时层级变了，入口就换位置。现在固定贴在侧栏菜单最末尾。"},
+      {"tag":"优化","title":"记住上次的页签和日期","desc":"重新打开回到你上次停的地方（今日登记 / 工时文本 / 日报成品），日期也保留，不用每天重新点回昨天。"},
+      {"tag":"优化","title":"抓取失败能看懂也能重试","desc":"失败时直接写清原因，并给一个「重试」按钮，同时显示上次成功的时间；不再是空白或停在旧数据上让人猜。"},
+      {"tag":"优化","title":"选中态去掉多余的两道蓝边","desc":"对照原生的「运行记录」选中样式：只有灰底、橙字和左侧 3px 橙竖条，没有上下蓝边。这一版按原生对齐。"}
+    ]
+  },
   "1.14.51": {
     "date": "2026-12-10",
     "summary": "更新检查改为多路兜底：GitHub 仓库 CDN、备用 CDN、WorkBuddy 托管三路依次尝试，任一有新版就能收到。",
@@ -252,8 +263,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.51';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.51'; }
+      return v?String(v):'1.14.52';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.52'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -421,6 +432,7 @@ OWB_CHANGELOG_END */
   var INSTALL_WATCH_T=0, INSTALL_WATCH_UNTIL=0;
   /* 本地更新说明：脚本装好后直接展示，不依赖网络；与头部 OWB_CHANGELOG 注释保持一致 */
   var CHANGELOGS={
+    '1.14.52':{"date": "2026-12-10", "summary": "按取数宝后台助手的做法改了一批日常使用上的小毛病：切到别的页面自动退出、入口位置固定、记住上次页签和日期、抓取失败能重试。", "items": [{"tag": "修复", "title": "切到别的模块时自动退出", "desc": "以前点了左侧别的菜单，日报工作台还盖在新页面上。现在按地址路径判断：真换了模块就自动收起；翻页只改地址参数时不收起，不会影响抓取。"}, {"tag": "修复", "title": "入口不再上下跳", "desc": "以前入口跟着「参数管理」那一层插，计划中心展开或收起时层级变了，入口就换位置。现在固定贴在侧栏菜单最末尾。"}, {"tag": "优化", "title": "记住上次的页签和日期", "desc": "重新打开回到你上次停的地方，日期也保留，不用每天重新点回昨天。"}, {"tag": "优化", "title": "抓取失败能看懂也能重试", "desc": "失败时直接写清原因，并给一个「重试」按钮，同时显示上次成功的时间；不再是空白或停在旧数据上让人猜。"}, {"tag": "优化", "title": "选中态去掉多余的两道蓝边", "desc": "对照原生的「运行记录」选中样式：只有灰底、橙字和左侧 3px 橙竖条，没有上下蓝边。这一版按原生对齐。"}]},
     '1.14.51':{"date": "2026-12-10", "summary": "更新检查改为多路兜底：GitHub 仓库 CDN、备用 CDN、WorkBuddy 托管三路依次尝试，任一有新版就能收到。", "items": [{"tag": "优化", "title": "更新检查三路兜底", "desc": "以前只认一个地址，那条断了就再也收不到更新。现在依次尝试 jsDelivr 主站、备用节点和 WorkBuddy 托管地址：某一路确实有更高版本就用它，没有就继续问下一路，避免 CDN 缓存滞后把新版本误判成「已是最新」。"}, {"tag": "新增", "title": "脚本已同步到 GitHub 仓库", "desc": "脚本同时发布到公开仓库 yyygod111/owb-userscripts，可通过 gcore.jsdelivr.net 直接下载，不再依赖单一托管。"}]},
     '1.14.50':{"date": "2026-12-10", "summary": "更新检查自愈：以前手填过本机/局域网分发地址的电脑，不再因为那个服务关掉就永远收不到新版本。", "items": [{"tag": "修复", "title": "失效的本机地址自动丢弃", "desc": "早期版本用过 127.0.0.1 或 10.20.2.61 上临时开的 8766 分发服务。那台电脑关了之后，手填过这个地址的电脑会一直连不上、再也不弹更新。现在脚本会识别这类本机/局域网地址，自动清掉并改回公网地址。"}, {"tag": "优化", "title": "手填错了会当场提醒", "desc": "在油猴菜单里设置更新检查地址时，如果填的是本机/局域网的临时地址，会直接提示「已忽略，仍用公网地址检查」，不用等到下次检查才发现没生效。"}]},
     '1.14.49':{"date": "2026-12-10", "summary": "侧栏选中特效按门户原样复刻（浅灰底 + 左侧橙竖条 + 橙字），并让点「日报工作台」时自动收起已展开的折叠菜单。", "items": [{"tag": "修复", "title": "选中底色和竖条终于出来了", "desc": "以前选中态是一条条写内联样式，门户自己的 CSS 带 !important 会把它顶掉，结果只有文字变橙、底色和左侧橙竖条都不显示。现在改成专用样式表配 !important，门户再重置也顶不掉。"}, {"tag": "修复", "title": "左侧橙竖条按截图补上", "desc": "竖条改为 3px 橙色、贴左边、占行高约七成，和「店铺管理」选中时一模一样；关闭工作台后竖条自动移除。"}, {"tag": "修复", "title": "没打开时不再显示成橙字", "desc": "入口的普通态文字色会避开橙色（以前参照行正好是选中行时，入口一进来就是橙字，看着像被选中了）。"}, {"tag": "修复", "title": "点日报工作台会收起已展开的折叠", "desc": "以前点入口只打开工作台，计划中心/数据中心这些已经展开的还开着。现在先让门户自己收起（兼容 aria-expanded、组件库 sub-menu、箭头旋转三种写法），收起后再盖工作台；门户延迟更新状态时 0.45 秒后会再补一次。"}, {"tag": "新增", "title": "侧栏诊断命令", "desc": "油猴菜单新增「诊断侧栏结构」，会把侧栏的真实标签/class/尺寸/aria 状态列出来，方便进一步对齐样式。"}]},
@@ -2422,6 +2434,7 @@ OWB_CHANGELOG_END */
   }
   function setViewDay(d){
     state.viewDay=String(d||'').slice(0,10);
+    try{ storeSet('owb_day_v1', state.viewDay); }catch(e){}
     try{ renderRecords(); renderWorklog(); }catch(e){}
     scrollRegTop();
   }
@@ -4308,6 +4321,26 @@ OWB_CHANGELOG_END */
     return (b.top-a.top)>6 && Math.abs(a.left-b.left)<8;
   }
 
+  /* 把内层（折叠子菜单里的）列表升到侧栏最外层那一列。
+     以前入口插在「参数管理」所在的那一层，展开/收起计划中心时层级会变，
+     入口就跟着上下跳——用户看到的现象是「切菜单时我这个菜单会变位置」。
+     现在一律贴到最外层菜单末尾，位置固定。 */
+  function outerSidebarList(list){
+    var cur=list, guard=0;
+    try{
+      var p=cur.parentElement;
+      while(p && p!==document.body && guard++<8){
+        var tag=p.tagName;
+        if(tag==='UL' || tag==='OL' || p.getAttribute('role')==='menu'){
+          var r=p.getBoundingClientRect();
+          if(r.left<380 && isVerticalList(p)) cur=p;
+        }
+        p=p.parentElement;
+      }
+    }catch(e){}
+    return cur;
+  }
+
   /* 量出「菜单文字」相对列表的左偏移、字号字体颜色，让新条目和它们严格对齐 */
   /* 量出「图标列 / 文字列」的位置和字号字体颜色，让新条目和菜单严格对齐 */
   function sampleMenuRow(row, list){
@@ -4483,8 +4516,9 @@ OWB_CHANGELOG_END */
       list=isVerticalList(cand) ? cand : findSidebarList();
       DIAG.list=!!list;
       if(!list) return false;
-      /* 只在确实是「参数管理」那一行时插在它后面，否则放到菜单末尾 */
-      if(box && box.parentNode===list && normTxt(box).indexOf(MENU_ANCHORS[0])===0) after=box;
+      /* 位置固定到最外层菜单末尾（不再跟着「参数管理」那一层走） */
+      try{ list=outerSidebarList(list)||list; }catch(e){}
+      after=null;
       /* 参照行：取列表里一条正常的、带文字的、非子菜单的行 */
       var kids=list.children;
       for(var i=0;i<kids.length;i++){
@@ -4514,7 +4548,7 @@ OWB_CHANGELOG_END */
     return false;
   }
   /* ============ 内嵌页面：铺满内容区（非弹窗） ============ */
-  var pageState={ open:false, host:null, hostDisplay:'', lastHref:location.href, openedAt:0 };
+  var pageState={ open:false, host:null, hostDisplay:'', lastHref:location.href, lastPath:location.pathname, openedAt:0 };
   /* 抓取状态：scraping=正在抓（会翻页）；scrapeAbort=用户已关页面，立即停止翻页 */
   var scraping=false, scrapeAbort=false;
 
@@ -4747,8 +4781,9 @@ OWB_CHANGELOG_END */
     st.textContent=
       sel+'{background-color:rgb(245,245,246)!important;background-image:none!important;'
         +'color:rgb(255,113,57)!important;font-weight:400!important;'
-        +'border-top:2px solid rgb(186,231,255)!important;'
-        +'border-bottom:2px solid rgb(186,231,255)!important;'
+        /* 实测原生选中行（运行记录）只有「灰底 + 橙字 + 左侧橙竖条」，
+           没有上下浅蓝边。上一版照另一处取样加了蓝边，看起来比原生多两道线。 */
+        +'border-top:0!important;border-bottom:0!important;border-left:0!important;border-right:0!important;'
         +'box-shadow:none!important}'
       +sel+' svg,'+sel+' svg *{stroke:rgb(139,144,159)!important;fill:none!important}'
       +sel+' .owb-entry-bar{position:absolute!important;left:0!important;top:12%!important;'
@@ -4986,7 +5021,9 @@ OWB_CHANGELOG_END */
     try{ applyPageRect(); }catch(e){}
     try{ setEntryActive(true); }catch(e){}
     pageState.openedAt=Date.now();
-    state.tab = state.tab || 'reg';
+    state.tab = state.tab || (function(){ try{ return storeGet('owb_tab_v1','reg')||'reg'; }catch(e){ return 'reg'; } })();
+    /* 回到上次停留的页签（以前每次都跳回「今日登记」） */
+    try{ switchTab(state.tab); }catch(e){}
     /* 打开前先确认当前门户：刚切了门户就直接按新门户显示，不等 8 秒轮询 */
     try{ portalProbe(); }catch(e){}
     try{ renderBanner(state.lastScrape); renderScrapeInfo(state.lastScrape||null); }catch(e){}
@@ -5043,9 +5080,19 @@ OWB_CHANGELOG_END */
   function renderBanner(d){
     var b=S('owb-banner'); if(!b) return;
     if(!d){ b.className='owb-banner'; b.innerHTML='<span>计划中心运行记录 · 还没抓取</span><span class="bd">点右上角「↻ 重新抓取」读取统计</span>'; return; }
+    if(d.ok) state.lastOkAt=Date.now();
     if(!d.ok){
       b.className='owb-banner err';
-      b.innerHTML='⚠ 未抓到运行统计：'+esc(d.msg||'请在「运行记录」页打开后重试');
+      /* 失败要说清楚三件事：为什么失败、上次成功是什么时候、现在能不能重试 */
+      var at='';
+      try{
+        if(state.lastOkAt){ var dt=new Date(state.lastOkAt); at=String(dt.getHours()).padStart(2,'0')+':'+String(dt.getMinutes()).padStart(2,'0'); }
+      }catch(e){}
+      b.innerHTML='⚠ 未抓到运行统计：'+esc(d.msg||'请在「运行记录」页打开后重试')
+        +' <button class="owb-mini" id="owb-banner-retry">重试</button>'
+        + (at?'<span class="bd">上次成功 '+at+'</span>':'<span class="bd">还没有成功记录</span>');
+      var rb=S('owb-banner-retry');
+      if(rb) rb.onclick=function(){ try{ doScrape(false); }catch(e){} };
       return;
     }
     var all=(d.pageTotal>0 && d.rows>=d.pageTotal);
@@ -6061,6 +6108,7 @@ OWB_CHANGELOG_END */
     ['reg','worklog','report'].forEach(function(k){ S('owb-p-'+k).classList.toggle('active', k===name); });
     var bd=sr.querySelector('.owb-body'); if(bd) bd.scrollTop=0;
     state.tab=name;
+    try{ storeSet('owb_tab_v1', name); }catch(e){}
   }
 
   /* ============ 编辑弹窗 ============ */
@@ -6442,10 +6490,18 @@ OWB_CHANGELOG_END */
       closePage();
     }, true);
     setInterval(function(){
-      /* 注意：不再因为 URL 变化自动收起。
-         抓取时要翻「运行记录」的分页，很多门户会把页码写进 URL，一改 URL 就把工作台关掉，
-         表现出来就是「点进去只在翻页、工作台进不去」。 */
+      /* URL 变化：以前一律不收起，怕抓取翻页时把工作台关掉。
+         现在改按「路径」判断——翻页只改 query / hash，pathname 不变，不会误关；
+         真正切到别的模块（pathname 变了）才收起，避免工作台盖在新页面上。
+         抓取进行中一律不收起（翻页可能写路径）。 */
       pageState.lastHref=location.href;
+      var pn=location.pathname;
+      if(pageState.lastPath!==pn){
+        pageState.lastPath=pn;
+        if(pageState.open && !scraping){ try{ closePage(); }catch(e){} }
+        /* 换页后门户可能整块重建侧栏，300ms 后补一次入口 */
+        setTimeout(function(){ try{ injectSideEntry(); }catch(e){} }, 300);
+      }
       /* 入口被门户重渲染冲掉、或被塞进折叠子菜单里看不见 → 重建 */
       if(!entryUsable()){
         injectSideEntry();
@@ -6495,6 +6551,8 @@ OWB_CHANGELOG_END */
   mountRoot();
   bind();
   watchPageExit();
+  /* 恢复上次查看的日期（以前每次打开都回到今天，翻旧账要重新点日历） */
+  try{ var _sd=storeGet('owb_day_v1',''); if(_sd) setViewDay(_sd); }catch(e){}
   /* 刚更新完脚本：先弹更新说明（本地判断，不联网、不操作页面） */
   setTimeout(function(){ checkInstalledUpdate(); }, 1200);
   /* 常驻监听：不管是否点过「前往更新」，只要本页开着时被别的页面写入了更新后的版本，就自动刷新 */
