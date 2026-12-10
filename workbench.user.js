@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.50
+// @version      1.14.51
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -20,6 +20,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.51": {
+    "date": "2026-12-10",
+    "summary": "更新检查改为多路兜底：GitHub 仓库 CDN、备用 CDN、WorkBuddy 托管三路依次尝试，任意一条通就能收到新版本。",
+    "items": [
+      {"tag":"优化","title":"更新检查三路兜底","desc":"以前只认一个地址，那条断了就再也收不到更新。现在依次尝试 jsDelivr 主站、备用节点和 WorkBuddy 托管地址，第一路失败自动换下一路，只要有一路通就会检查到新版本。"},
+      {"tag":"新增","title":"脚本已同步到 GitHub 仓库","desc":"脚本同时发布到公开仓库 yyygod111/owb-userscripts，可通过 gcore.jsdelivr.net 直接下载，不再依赖单一托管。"}
+    ]
+  },
   "1.14.50": {
     "date": "2026-12-10",
     "summary": "更新检查自愈：以前手填过本机/局域网分发地址的电脑，不再因为那个服务关掉就永远收不到新版本。",
@@ -244,8 +252,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.50';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.50'; }
+      return v?String(v):'1.14.51';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.51'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -413,6 +421,7 @@ OWB_CHANGELOG_END */
   var INSTALL_WATCH_T=0, INSTALL_WATCH_UNTIL=0;
   /* 本地更新说明：脚本装好后直接展示，不依赖网络；与头部 OWB_CHANGELOG 注释保持一致 */
   var CHANGELOGS={
+    '1.14.51':{"date": "2026-12-10", "summary": "更新检查改为多路兜底：GitHub 仓库 CDN、备用 CDN、WorkBuddy 托管三路依次尝试，任意一条通就能收到新版本。", "items": [{"tag": "优化", "title": "更新检查三路兜底", "desc": "以前只认一个地址，那条断了就再也收不到更新。现在依次尝试 jsDelivr 主站、备用节点和 WorkBuddy 托管地址，第一路失败自动换下一路，只要有一路通就会检查到新版本。"}, {"tag": "新增", "title": "脚本已同步到 GitHub 仓库", "desc": "脚本同时发布到公开仓库 yyygod111/owb-userscripts，可通过 gcore.jsdelivr.net 直接下载，不再依赖单一托管。"}]},
     '1.14.50':{"date": "2026-12-10", "summary": "更新检查自愈：以前手填过本机/局域网分发地址的电脑，不再因为那个服务关掉就永远收不到新版本。", "items": [{"tag": "修复", "title": "失效的本机地址自动丢弃", "desc": "早期版本用过 127.0.0.1 或 10.20.2.61 上临时开的 8766 分发服务。那台电脑关了之后，手填过这个地址的电脑会一直连不上、再也不弹更新。现在脚本会识别这类本机/局域网地址，自动清掉并改回公网地址。"}, {"tag": "优化", "title": "手填错了会当场提醒", "desc": "在油猴菜单里设置更新检查地址时，如果填的是本机/局域网的临时地址，会直接提示「已忽略，仍用公网地址检查」，不用等到下次检查才发现没生效。"}]},
     '1.14.49':{"date": "2026-12-10", "summary": "侧栏选中特效按门户原样复刻（浅灰底 + 左侧橙竖条 + 橙字），并让点「日报工作台」时自动收起已展开的折叠菜单。", "items": [{"tag": "修复", "title": "选中底色和竖条终于出来了", "desc": "以前选中态是一条条写内联样式，门户自己的 CSS 带 !important 会把它顶掉，结果只有文字变橙、底色和左侧橙竖条都不显示。现在改成专用样式表配 !important，门户再重置也顶不掉。"}, {"tag": "修复", "title": "左侧橙竖条按截图补上", "desc": "竖条改为 3px 橙色、贴左边、占行高约七成，和「店铺管理」选中时一模一样；关闭工作台后竖条自动移除。"}, {"tag": "修复", "title": "没打开时不再显示成橙字", "desc": "入口的普通态文字色会避开橙色（以前参照行正好是选中行时，入口一进来就是橙字，看着像被选中了）。"}, {"tag": "修复", "title": "点日报工作台会收起已展开的折叠", "desc": "以前点入口只打开工作台，计划中心/数据中心这些已经展开的还开着。现在先让门户自己收起（兼容 aria-expanded、组件库 sub-menu、箭头旋转三种写法），收起后再盖工作台；门户延迟更新状态时 0.45 秒后会再补一次。"}, {"tag": "新增", "title": "侧栏诊断命令", "desc": "油猴菜单新增「诊断侧栏结构」，会把侧栏的真实标签/class/尺寸/aria 状态列出来，方便进一步对齐样式。"}]},
     '1.14.48':{"date": "2026-12-09", "summary": "更新推送改用公网地址，所有电脑都能自动收到新版本提醒，不再依赖某台电脑常开。", "items": [{"tag": "新增", "title": "公网更新地址", "desc": "脚本现在从固定的公网地址检查新版本并下载安装，任何能上网的电脑都能收到提醒，不用再开 127.0.0.1 或局域网那台电脑。"}, {"tag": "优化", "title": "新电脑零配置", "desc": "从这个公网页面安装脚本后，更新检查地址自动就是公网地址，不用再手动在油猴菜单里设置。"}, {"tag": "优化", "title": "老电脑自动切换", "desc": "已装的电脑升级到本版后，更新检查地址会自动从本机/局域网切到公网；只有你手动在菜单里设过地址才以你设的为准。"}, {"tag": "注意", "title": "升级方式", "desc": "这是第一版公网分发，仍需在篡改猴里手动更新一次到 v1.14.48；从下一版起就能全自动收到推送并在装完后自动刷新。"}]},
@@ -487,14 +496,21 @@ OWB_CHANGELOG_END */
   }
 
   /* 内置更新检查地址：拖文件安装时油猴记不到安装来源，这里给一个默认地址兜底。
-     换成「大家都能访问到的脚本地址」即可；也可用油猴菜单「设置更新检查地址」单独覆盖（优先级更高）。 */
-  var UPDATE_HOME='https://owb-userscript.app.workbuddy.host/workbench.user.js?sharecode=AR2FXIOUJM';
+     多路兜底（任一可达即可）：GitHub 仓库走 jsDelivr、备用节点、WorkBuddy 托管。
+     也可用油猴菜单「设置更新检查地址」单独覆盖（优先级最高）。 */
+  var UPDATE_MIRRORS=[
+    'https://gcore.jsdelivr.net/gh/yyygod111/owb-userscripts@main/workbench.user.js',
+    'https://fastly.jsdelivr.net/gh/yyygod111/owb-userscripts@main/workbench.user.js',
+    'https://owb-userscript.app.workbuddy.host/workbench.user.js?sharecode=AR2FXIOUJM'
+  ];
+  var UPDATE_HOME=UPDATE_MIRRORS[0];
   /* 历史失效地址自愈：早期版本用过本机/局域网的临时分发服务（127.0.0.1:8766、10.20.2.61:8766 等），
      服务停掉后，手填过这些地址的电脑会一直连不上、永远收不到推送。这里直接判定为失效并清掉，回落公网地址。
      只有用户手填的「公网地址」或其他外部地址才继续保留。 */
   function isDeadLocalSource(u){
     var s=String(u||'').trim(); if(!s) return false;
     if(/owb-userscript\.app\.workbuddy\.host/i.test(s)) return false;
+    if(/jsdelivr\.net\//i.test(s)) return false;
     if(/^https?:\/\/(127\.0\.0\.1|localhost|0\.0\.0\.0)(:\d+)?([\/?#]|$)/i.test(s)) return true;
     if(/^https?:\/\/(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)\d+\.\d+(:\d+)?([\/?#]|$)/i.test(s)) return true;
     if(/^https?:\/\/[^\/]+:8766([\/?#]|$)/i.test(s)) return true;
@@ -513,11 +529,28 @@ OWB_CHANGELOG_END */
         var s=GM_info.script;
         /* 公网地址优先：老电脑以前从 127.0.0.1 装，GM_info 里记的是本机地址，
            若继续优先用它就永远收不到公网推送。只有用户手动在菜单里设过地址才以手动值为准（上面已处理）。 */
-        if(s.updateURL && /owb-userscript\.app\.workbuddy\.host/.test(s.updateURL)) return String(s.updateURL);
-        if(s.downloadURL && /owb-userscript\.app\.workbuddy\.host/.test(s.downloadURL)) return String(s.downloadURL);
+        if(s.updateURL && /owb-userscript\.app\.workbuddy\.host|jsdelivr\.net/.test(s.updateURL)) return String(s.updateURL);
+        if(s.downloadURL && /owb-userscript\.app\.workbuddy\.host|jsdelivr\.net/.test(s.downloadURL)) return String(s.downloadURL);
       }
     }catch(e){}
     return UPDATE_HOME;
+  }
+  /* 候选地址列表：用户手填的优先，其后依次是内置多路镜像（去重） */
+  function updateSourceCandidates(){
+    var out=[], seen={};
+    function push(u){
+      u=String(u||'').trim(); if(!u) return;
+      if(seen[u]) return; seen[u]=1; out.push(u);
+    }
+    try{ var u0=storeGet(KEY_UPDATE_URL,''); if(u0 && !isDeadLocalSource(u0)) push(u0); }catch(e){}
+    try{
+      if(typeof GM_info!=='undefined' && GM_info.script){
+        var s=GM_info.script;
+        if(s.updateURL && !isDeadLocalSource(s.updateURL)) push(s.updateURL);
+      }
+    }catch(e){}
+    for(var i=0;i<UPDATE_MIRRORS.length;i++) push(UPDATE_MIRRORS[i]);
+    return out;
   }
   function verNums(v){
     return String(v==null?'':v).replace(/^v/i,'').split(/[.\-_]/).map(function(x){ var n=parseInt(x,10); return isNaN(n)?0:n; });
@@ -682,19 +715,26 @@ OWB_CHANGELOG_END */
     },1000);
   }
   function checkUpdate(force){
-    var url=updateSourceUrl();
-    if(!url){ if(force) toast('没有可用的更新来源地址，请用油猴菜单「设置更新检查地址」填一个'); return; }
+    var list=updateSourceCandidates();
+    if(!list.length){ if(force) toast('没有可用的更新来源地址，请用油猴菜单「设置更新检查地址」填一个'); return; }
     if(!force){
       if(Date.now()-LAST_UPDATE_CHECK<UPDATE_TTL) return;
       if(storeGet(KEY_UPDATE_IGNORE,'')===VER) return;
     }
     LAST_UPDATE_CHECK=Date.now();
-    readRemoteVersion(url,function(info){
-      var remote=info&&info.version;
-      if(!remote) return;
-      if(verGreater(remote,VER) && storeGet(KEY_UPDATE_IGNORE,'')!==remote) showUpdatePopup(remote,url,info.logs);
-      else if(force) toast('已是最新版本 v'+VER);
-    });
+    /* 多路兜底：依次尝试候选地址，任意一路拿到版本号就停 */
+    var i=0;
+    function next(){
+      if(i>=list.length){ if(force) toast('更新检查失败：'+list.length+' 个地址都连不上，请稍后再试'); return; }
+      var url=list[i++];
+      readRemoteVersion(url,function(info){
+        var remote=info&&info.version;
+        if(!remote){ next(); return; }
+        if(verGreater(remote,VER) && storeGet(KEY_UPDATE_IGNORE,'')!==remote) showUpdatePopup(remote,url,info.logs);
+        else if(force) toast('已是最新版本 v'+VER);
+      });
+    }
+    next();
   }
   /* 脚本刚更新完：本地版本号变了就弹「更新说明」，不走网络，装完马上能看到改了什么 */
   function checkInstalledUpdate(){
