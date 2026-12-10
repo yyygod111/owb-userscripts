@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.52
+// @version      1.14.53
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -20,6 +20,15 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.53": {
+    "date": "2026-12-10",
+    "summary": "侧栏入口改成直接克隆门户自己的菜单行，选中态借用门户自己的选中 class —— 灰底、橙字、左侧橙竖条全部由门户 CSS 画出来，和原生的「计划管理」完全一致。",
+    "items": [
+      {"tag":"修复","title":"选中态的左侧橙竖条出来了","desc":"以前是自己拼样式，门户的 !important 重置会把竖条吃掉。现在按取数宝后台助手的做法：克隆门户现成的一行当入口，选中时只切换门户自己的选中 class，竖条、灰底、橙字都由门户 CSS 画，样式天然一模一样。"},
+      {"tag":"修复","title":"入口缩进与行高和原生对齐","desc":"克隆行继承了原生 class 与内联样式，图标列、文字列、行高、内边距都不再靠测量估算，和同级菜单项严格对齐。"},
+      {"tag":"修复","title":"普通态 hover 用门户原生效果","desc":"克隆入口不再用内联背景覆盖 hover，交给门户自己的悬浮样式。"}
+    ]
+  },
   "1.14.52": {
     "date": "2026-12-10",
     "summary": "按取数宝后台助手的做法改了一批日常使用上的小毛病：切到别的页面自动退出、入口位置固定、记住上次页签和日期、抓取失败能重试。",
@@ -263,8 +272,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.52';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.52'; }
+      return v?String(v):'1.14.53';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.53'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -432,6 +441,7 @@ OWB_CHANGELOG_END */
   var INSTALL_WATCH_T=0, INSTALL_WATCH_UNTIL=0;
   /* 本地更新说明：脚本装好后直接展示，不依赖网络；与头部 OWB_CHANGELOG 注释保持一致 */
   var CHANGELOGS={
+    '1.14.53':{"date": "2026-12-10", "summary": "侧栏入口改成直接克隆门户自己的菜单行，选中态借用门户自己的选中 class —— 灰底、橙字、左侧橙竖条全部由门户 CSS 画出来，和原生的「计划管理」完全一致。", "items": [{"tag": "修复", "title": "选中态的左侧橙竖条出来了", "desc": "按取数宝后台助手的做法：克隆门户现成的一行当入口，选中时只切换门户自己的选中 class，竖条、灰底、橙字都由门户 CSS 画。"}, {"tag": "修复", "title": "入口缩进与行高和原生对齐", "desc": "克隆行继承原生 class 与内联样式，图标列、文字列、行高、内边距不再靠测量估算。"}, {"tag": "修复", "title": "普通态 hover 用门户原生效果", "desc": "克隆入口不再用内联背景覆盖 hover。"}]},
     '1.14.52':{"date": "2026-12-10", "summary": "按取数宝后台助手的做法改了一批日常使用上的小毛病：切到别的页面自动退出、入口位置固定、记住上次页签和日期、抓取失败能重试。", "items": [{"tag": "修复", "title": "切到别的模块时自动退出", "desc": "以前点了左侧别的菜单，日报工作台还盖在新页面上。现在按地址路径判断：真换了模块就自动收起；翻页只改地址参数时不收起，不会影响抓取。"}, {"tag": "修复", "title": "入口不再上下跳", "desc": "以前入口跟着「参数管理」那一层插，计划中心展开或收起时层级变了，入口就换位置。现在固定贴在侧栏菜单最末尾。"}, {"tag": "优化", "title": "记住上次的页签和日期", "desc": "重新打开回到你上次停的地方，日期也保留，不用每天重新点回昨天。"}, {"tag": "优化", "title": "抓取失败能看懂也能重试", "desc": "失败时直接写清原因，并给一个「重试」按钮，同时显示上次成功的时间；不再是空白或停在旧数据上让人猜。"}, {"tag": "优化", "title": "选中态去掉多余的两道蓝边", "desc": "对照原生的「运行记录」选中样式：只有灰底、橙字和左侧 3px 橙竖条，没有上下蓝边。这一版按原生对齐。"}]},
     '1.14.51':{"date": "2026-12-10", "summary": "更新检查改为多路兜底：GitHub 仓库 CDN、备用 CDN、WorkBuddy 托管三路依次尝试，任一有新版就能收到。", "items": [{"tag": "优化", "title": "更新检查三路兜底", "desc": "以前只认一个地址，那条断了就再也收不到更新。现在依次尝试 jsDelivr 主站、备用节点和 WorkBuddy 托管地址：某一路确实有更高版本就用它，没有就继续问下一路，避免 CDN 缓存滞后把新版本误判成「已是最新」。"}, {"tag": "新增", "title": "脚本已同步到 GitHub 仓库", "desc": "脚本同时发布到公开仓库 yyygod111/owb-userscripts，可通过 gcore.jsdelivr.net 直接下载，不再依赖单一托管。"}]},
     '1.14.50':{"date": "2026-12-10", "summary": "更新检查自愈：以前手填过本机/局域网分发地址的电脑，不再因为那个服务关掉就永远收不到新版本。", "items": [{"tag": "修复", "title": "失效的本机地址自动丢弃", "desc": "早期版本用过 127.0.0.1 或 10.20.2.61 上临时开的 8766 分发服务。那台电脑关了之后，手填过这个地址的电脑会一直连不上、再也不弹更新。现在脚本会识别这类本机/局域网地址，自动清掉并改回公网地址。"}, {"tag": "优化", "title": "手填错了会当场提醒", "desc": "在油猴菜单里设置更新检查地址时，如果填的是本机/局域网的临时地址，会直接提示「已忽略，仍用公网地址检查」，不用等到下次检查才发现没生效。"}]},
@@ -4394,15 +4404,116 @@ OWB_CHANGELOG_END */
   }
 
   function bindEntry(el){
-    el.onmouseenter=function(){ if(!pageState.open) el.style.background='#f6f8fa'; };
-    el.onmouseleave=function(){ if(!pageState.open) el.style.background='transparent'; };
+    if(el && el.getAttribute && el.getAttribute('data-owb-cloned')==='1'){
+      /* 克隆来的原生行：hover 交给门户自己的 CSS，别用内联覆盖 */
+    }else{
+      el.onmouseenter=function(){ if(!pageState.open) el.style.background='#f6f8fa'; };
+      el.onmouseleave=function(){ if(!pageState.open) el.style.background='transparent'; };
+    }
     /* 点击不在这里处理：统一交给 document 捕获阶段的处理器。
        门户（Vue/Element）常在 document 上做路由拦截，先 stopPropagation 就把这里的点击吞掉了，
        表现就是「点了一点反应都没有」。 */
   }
 
-  /* 自建一条干净的行：不带门户 class，但图标/文字严格落在门户的图标列与文字列上 */
+  /* ===== 照抄取数宝后台助手的做法（它的 raBuildSidebarMenuItem / raSyncMenuHighlight）=====
+     它不自己画菜单项：用门户自己的 class 建 <li>，选中时只切换门户自己的选中 class，
+     灰底 / 橙字 / 左侧橙竖条全由门户 CSS 画出来。
+     这里再往前走一步——直接把门户现成的一行 cloneNode 过来，class、内联样式、图标容器、
+     缩进层级全部原样继承，普通态与原生逐像素一致；选中态照样借门户的 class。
+     手搓那条（buildEntryManual）只在克隆不到模板行时兜底。 */
+  function pickTemplateRow(list, ref){
+    var cands=[], i;
+    if(ref && ref.tagName) cands.push(ref);
+    try{
+      var kids=list.children;
+      for(i=0;i<kids.length;i++){ if(kids[i]!==ref) cands.push(kids[i]); }
+      var deep=list.querySelectorAll('li,a,div');
+      for(i=0;i<deep.length && i<240;i++){ if(deep[i]!==ref) cands.push(deep[i]); }
+    }catch(e){}
+    for(i=0;i<cands.length;i++){
+      var el=cands[i];
+      if(!el || el.id===MENU_ID || el.getAttribute('data-owb-entry')) continue;
+      if(el.querySelector && el.querySelector('ul,ol')) continue;      /* 折叠项带着子列表，不能当模板 */
+      var t=normTxt(el);
+      if(!t || t.length>16) continue;
+      if(rowSelected(el)) continue;                                    /* 别把选中态一起克隆进来 */
+      var r=el.getBoundingClientRect();
+      if(r.height<22 || r.height>58 || r.width<90) continue;
+      if(!inSidebar(r)) continue;
+      return el;
+    }
+    return null;
+  }
+  function stripActiveMarks(node){
+    try{
+      node.removeAttribute('id'); node.removeAttribute('aria-current');
+      node.removeAttribute('aria-expanded'); node.removeAttribute('aria-selected');
+      node.removeAttribute('data-active'); node.removeAttribute('onclick');
+      var cls=Array.prototype.slice.call(node.classList||[]);
+      for(var i=0;i<cls.length;i++){
+        if(/active|selected|current|open|expand|checked/i.test(cls[i])) node.classList.remove(cls[i]);
+      }
+      if(node.style){
+        if(isOrange(node.style.color)) node.style.color='';
+        if(node.style.backgroundColor) node.style.backgroundColor='';
+      }
+    }catch(e){}
+  }
+  function buildEntryByClone(list, ref, after){
+    var tpl=pickTemplateRow(list, ref);
+    if(!tpl) return null;
+    var el=tpl.cloneNode(true);
+    stripActiveMarks(el);                       /* 先清身份/激活痕迹，再写我们自己的标记（否则 id 会被清掉） */
+    el.id=MENU_ID;
+    el.setAttribute('data-owb-entry','1');
+    el.setAttribute('data-owb-cloned','1');
+    el.title=MENU_TXT+' '+MENU_VER;
+    var inner=el.querySelectorAll('*');
+    for(var i=0;i<inner.length;i++) stripActiveMarks(inner[i]);
+    /* 保留原生容器，只换里面的文字与图标 */
+    var textEl=null, iconEl=null;
+    for(var j=0;j<inner.length;j++){
+      var m=inner[j];
+      var txt=String(m.textContent||'');
+      if(!textEl && m.children.length===0 && /[^\s]/.test(txt)) textEl=m;
+    }
+    /* 图标容器：图标的文字是空的，所以上面那轮拿不到，单独找一遍 */
+    for(var k=0;k<inner.length;k++){
+      var n2=inner[k];
+      if(/[^\s]/.test(String(n2.textContent||''))) continue;
+      if(n2.querySelector('svg,img,i,em,use') || /icon/i.test(String(n2.className||''))){ iconEl=n2; break; }
+    }
+    var iconColor='#98a2b3';
+    if(iconEl){
+      try{
+        iconEl.innerHTML=rowIconSvg(16, iconColor, 0);
+        if(iconEl.style){ iconEl.style.display='inline-flex'; iconEl.style.alignItems='center'; iconEl.style.justifyContent='center'; }
+      }catch(e){}
+    }
+    if(textEl){
+      textEl.textContent=MENU_TXT;
+    }else{
+      var sp=document.createElement('span');
+      sp.textContent=MENU_TXT;
+      el.appendChild(sp);
+    }
+    if(el.style){ el.style.cursor='pointer'; el.style.overflow='visible'; }
+    el.setAttribute('data-owb-color','');
+    el.setAttribute('data-owb-icon', iconColor);
+    el.setAttribute('data-owb-weight','');
+    list.insertBefore(el, after?after.nextSibling:null);
+    return el;
+  }
+
   function buildEntry(list, ref, after){
+    var el=null;
+    try{ el=buildEntryByClone(list, ref, after); }catch(e){ el=null; }
+    if(el) return el;
+    return buildEntryManual(list, ref, after);
+  }
+
+  /* 兜底：自建一条干净的行（克隆不到门户菜单行时才用） */
+  function buildEntryManual(list, ref, after){
     var el=document.createElement('div');
     var s=sampleMenuRow(ref||list.firstElementChild||list, list);
     var iconSize=Math.round(s.iconW||16); if(iconSize<14||iconSize>22) iconSize=16;
@@ -4465,9 +4576,10 @@ OWB_CHANGELOG_END */
     var cs=window.getComputedStyle(e);
     if(cs.display==='none' || cs.visibility==='hidden' || cs.opacity==='0') return false;
     try{
-      var tn=null;
-      for(var c=e.lastChild;c;c=c.previousSibling){
-        if(c.nodeType===3 && /[^\s]/.test(c.nodeValue)){ tn=c; break; }
+      /* 入口可能是克隆来的原生行，文字在 span 里而不是直接子文本节点，用 TreeWalker 找 */
+      var tn=null, w=document.createTreeWalker(e, NodeFilter.SHOW_TEXT, null, false), tnode;
+      while((tnode=w.nextNode())){
+        if(tnode.nodeValue && /[^\s]/.test(tnode.nodeValue)){ tn=tnode; break; }
       }
       if(!tn) return false;                     /* 文字节点都没了 = 被清掉了 */
       var rg=document.createRange();
@@ -4541,6 +4653,8 @@ OWB_CHANGELOG_END */
     if(!el && (OWB_TRUST_HOST || owbHasPortalText())){ try{ el=buildPinned(row); }catch(e){ DIAG.err=String(e&&e.message||e); } }
     if(!el) return false;
     bindEntry(el);
+    /* 趁门户此刻还有原生选中行，先把「选中 class」采下来（取数宝也是靠这个切高亮） */
+    try{ nativeActiveClasses(); }catch(e){}
     if(pageState.open) setEntryActive(true);
     DIAG.entry=entryUsable();
     if(DIAG.entry){ menuFail=0; return true; }
@@ -4786,9 +4900,11 @@ OWB_CHANGELOG_END */
         +'border-top:0!important;border-bottom:0!important;border-left:0!important;border-right:0!important;'
         +'box-shadow:none!important}'
       +sel+' svg,'+sel+' svg *{stroke:rgb(139,144,159)!important;fill:none!important}'
-      +sel+' .owb-entry-bar{position:absolute!important;left:0!important;top:12%!important;'
-        +'height:76%!important;width:3px!important;background:rgb(255,113,57)!important;'
-        +'border-radius:0 2px 2px 0!important;pointer-events:none!important;z-index:3!important}';
+      /* 竖条不再依赖选中 class：原生行如果只给了灰底橙字、没画竖条，这里补一根，
+         几何按原生实测（整行高、贴左缘 3px） */
+      +'#'+MENU_ID+' .owb-entry-bar{position:absolute!important;left:0!important;top:0!important;'
+        +'height:100%!important;width:3px!important;background:rgb(255,113,57)!important;'
+        +'border-radius:0!important;pointer-events:none!important;z-index:3!important;display:block!important}';
     (document.head||document.documentElement).appendChild(st);
   }
   function nativeNormalColor(){
@@ -4880,25 +4996,155 @@ OWB_CHANGELOG_END */
     /* 底色 / 橙字 / 上下浅蓝边 / 左侧竖条全在 ensureEntryStyle() 的样式表里，
        这里只保证 class 和竖条节点在位——门户清掉 inline 也不影响。 */
   }
+  /* ===== 选中态：先借门户自己的 class（取数宝 raSyncMenuHighlight 的做法），
+     门户没画出来才用我们自己的样式表兜底 ===== */
+  var ACTIVE_CLASS_CACHE=null;
+  var ACTIVE_CANDIDATES=['is-active','el-menu-item-active','menu-item-active','is-selected',
+                         'active','selected','current','ant-menu-item-selected'];
+  function nativeActiveClasses(){
+    if(ACTIVE_CLASS_CACHE && ACTIVE_CLASS_CACHE.length) return ACTIVE_CLASS_CACHE;
+    var rows=[], i;
+    try{ rows=menuRows(); }catch(e){ rows=[]; }
+    var sel=null;
+    for(i=0;i<rows.length;i++){
+      try{ if(rowSelected(rows[i])){ sel=rows[i]; break; } }catch(e){}
+    }
+    if(sel){
+      var cls=sel.classList, hit=[];
+      for(i=0;i<cls.length;i++){
+        var c=cls[i];
+        if(/^owb-/.test(c)) continue;
+        if(/active|selected|current|checked/i.test(c)) hit.push(c);
+      }
+      if(!hit.length){
+        /* class 名字里看不出来：拿一条普通兄弟行做差集，找出选中行独有的 class */
+        var sib=null, kids=sel.parentElement?sel.parentElement.children:[];
+        for(var s=0;s<kids.length;s++){
+          var k=kids[s];
+          if(k===sel || k.nodeType!==1) continue;
+          try{ if(rowSelected(k) || !normTxt(k)) continue; }catch(e2){ continue; }
+          sib=k; break;
+        }
+        if(sib){
+          var base={}, bc=Array.prototype.slice.call(sib.classList);
+          for(i=0;i<bc.length;i++) base[bc[i]]=1;
+          for(i=0;i<cls.length;i++){
+            if(!base[cls[i]] && !/^owb-/.test(cls[i])) hit.push(cls[i]);
+          }
+        }
+      }
+      if(hit.length){ ACTIVE_CLASS_CACHE=hit; return hit; }
+    }
+    return null;
+  }
+  /* 采不到就逐个试常见选中类名，谁能把行画成选中态就用谁（试完立刻回滚，不留脏 class） */
+  function probeActiveClass(en){
+    for(var i=0;i<ACTIVE_CANDIDATES.length;i++){
+      var c=ACTIVE_CANDIDATES[i];
+      en.classList.add(c);
+      if(looksSelected(en)){ ACTIVE_CLASS_CACHE=[c]; return c; }
+      en.classList.remove(c);
+    }
+    return null;
+  }
+  function looksSelected(en){
+    try{
+      var cs=getComputedStyle(en);
+      if(isOrange(cs.color) || visibleBg(cs.backgroundColor)) return true;
+      var kids=en.querySelectorAll('*');
+      for(var i=0;i<kids.length;i++){ if(isOrange(getComputedStyle(kids[i]).color)) return true; }
+    }catch(e){}
+    return false;
+  }
+  /* 行内（含伪元素）有没有一根橙/蓝竖条 */
+  function hasLeftBar(en){
+    try{
+      if(pseudoBar(getComputedStyle(en,'::before')) || pseudoBar(getComputedStyle(en,'::after'))) return true;
+      var er=en.getBoundingClientRect(), kids=en.querySelectorAll('*');
+      for(var i=0;i<kids.length;i++){
+        var r=kids[i].getBoundingClientRect();
+        if(r.width>8 || r.height<14) continue;
+        if(r.left-er.left>40) continue;
+        var c=getComputedStyle(kids[i]).backgroundColor;
+        if(isOrange(c) || blueish(c)) return true;
+      }
+    }catch(e){}
+    return false;
+  }
+  /* 原生竖条的位置：贴在整个侧栏左缘，而菜单行常带左侧缩进，按实测差值把我们的竖条对过去 */
+  function nativeBarLeft(){
+    var list=findSidebarList(); if(!list) return null;
+    var our=document.getElementById(MENU_ID), all=list.querySelectorAll('*');
+    for(var i=0;i<all.length;i++){
+      var el=all[i];
+      if(el===our || (our&&el.contains(our))) continue;
+      if(our && el.contains && el.contains(our)) continue;
+      var r=el.getBoundingClientRect();
+      if(r.width>8 || r.height<14 || r.height>80) continue;
+      var c=getComputedStyle(el).backgroundColor;
+      if(isOrange(c) || blueish(c)) return r.left;
+    }
+    return null;
+  }
+  function ensureEntryBar(en){
+    if(hasLeftBar(en)) return;                       /* 门户自己画了，别再加一根 */
+    ensureEntryStyle();
+    en.style.position='relative';
+    var bar=en.querySelector('.owb-entry-bar');
+    if(!bar){ bar=document.createElement('i'); bar.className='owb-entry-bar'; en.appendChild(bar); }
+    var off=0;
+    try{
+      var nl=nativeBarLeft(), er=en.getBoundingClientRect();
+      if(nl!=null && er.left!=null){
+        var d=Math.round(nl-er.left);
+        if(d<=0 && d>=-40) off=d;                    /* 只接受往左挪的少量修正 */
+      }
+    }catch(e){}
+    bar.style.setProperty('left', off+'px', 'important');
+  }
   function setEntryActive(on){
     var en=document.getElementById(MENU_ID); if(!en) return;
     var svg=en.querySelector('svg');
+    var cloned=en.getAttribute('data-owb-cloned')==='1';
+    var actCls=null;
     if(on){
-      /* 先读原生选中样式，再压掉它，保证只有一个菜单有选中底色；
-         采不到时沿用上次采到的（门户 SPA 重渲染会暂时读不到），再兜底到实测默认值。 */
-      var fresh=readNativeSelectedStyle();
-      if(fresh) NATIVE_SEL_CACHE=fresh;
-      applyEntryStyle(en, NATIVE_SEL_CACHE||DEFAULT_NATIVE_STYLE);
+      ensureEntryStyle();
+      /* 1) 克隆来的行：直接切门户自己的选中 class —— 底/字/竖条都由门户 CSS 画 */
+      if(cloned){
+        actCls=nativeActiveClasses();
+        if(actCls){ for(var i=0;i<actCls.length;i++) en.classList.add(actCls[i]); }
+        else{
+          var one=probeActiveClass(en);
+          if(one) actCls=[one];
+        }
+      }
+      /* 2) 门户 class 没画出选中样（或手搓入口）：用自己的样式表兜底 */
+      if(!looksSelected(en)){
+        var fresh=readNativeSelectedStyle();
+        if(fresh) NATIVE_SEL_CACHE=fresh;
+        applyEntryStyle(en, NATIVE_SEL_CACHE||DEFAULT_NATIVE_STYLE);
+      }else{
+        en.classList.remove(ENTRY_SEL_CLASS);
+      }
+      /* 3) 有选中样但缺左侧竖条时补一根（原生某些页面靠独立元素画竖条） */
+      ensureEntryBar(en);
       suppressNativeMenu();
     }else{
+      if(actCls){ for(var k=0;k<actCls.length;k++) en.classList.remove(actCls[k]); }
+      if(ACTIVE_CLASS_CACHE){ for(var m=0;m<ACTIVE_CLASS_CACHE.length;m++) en.classList.remove(ACTIVE_CLASS_CACHE[m]); }
       en.classList.remove(ENTRY_SEL_CLASS);
       if(svg) svg.setAttribute('stroke', en.getAttribute('data-owb-icon')||'#98a2b3');
-      en.style.background='transparent';
-      en.style.color=en.getAttribute('data-owb-color')||'#5b6472';
-      en.style.fontWeight=en.getAttribute('data-owb-weight')||'400';
+      var bar0=en.querySelector('.owb-entry-bar'); if(bar0) bar0.parentNode.removeChild(bar0);
+      if(cloned){
+        /* 克隆行：普通态交给门户原生样式，只清掉我们自己加过的内联痕迹 */
+        en.style.background=''; en.style.color=''; en.style.fontWeight='';
+      }else{
+        en.style.background='transparent';
+        en.style.color=en.getAttribute('data-owb-color')||'#5b6472';
+        en.style.fontWeight=en.getAttribute('data-owb-weight')||'400';
+      }
       ['Top','Right','Bottom','Left'].forEach(function(side){ en.style['border'+side]='0 solid transparent'; });
       en.style.boxShadow='none';
-      var bar=en.querySelector('.owb-entry-bar'); if(bar) bar.parentNode.removeChild(bar);
       releaseNativeMenu();
     }
   }
