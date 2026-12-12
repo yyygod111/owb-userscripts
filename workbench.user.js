@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.56
+// @version      1.14.57
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.57": {
+    "date": "2026-12-12",
+    "summary": "每次点开工作台都落在「今日登记」，不再接着上次停留的页签（以前会停在工时文本/日报成品）。",
+    "items": [
+      {"tag":"修复","title":"进来第一眼就是今日登记","desc":"以前会恢复上次看的那一页，停过「工时文本」的话，下次点开还是工时文本，看着像当天登记没进数据。现在每次打开都从今日登记开始。"},
+      {"tag":"优化","title":"页签仍然随手可切","desc":"打开后照样能点工时文本/日报成品，只是下次重新打开会回到今日登记。"}
+    ]
+  },
   "1.14.56": {
     "date": "2026-12-12",
     "summary": "更新检查加一条「一推送就能看到」的直连通道：直接读 GitHub 仓库原文，不再被 CDN 的 12 小时缓存和托管页是否重新部署卡住。",
@@ -310,8 +318,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.56';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.56'; }
+      return v?String(v):'1.14.57';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.57'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -479,6 +487,7 @@ OWB_CHANGELOG_END */
   var INSTALL_WATCH_T=0, INSTALL_WATCH_UNTIL=0;
   /* 本地更新说明：脚本装好后直接展示，不依赖网络；与头部 OWB_CHANGELOG 注释保持一致 */
   var CHANGELOGS={
+    '1.14.57':{"date": "2026-12-12", "summary": "每次打开都落在「今日登记」，不再恢复上次停留的页签。", "items": [{"tag": "修复", "title": "默认今日登记", "desc": "停过工时文本的话，下次点开也回到今日登记。"}]},
     '1.14.56':{"date": "2026-12-12", "summary": "更新检查加 GitHub 仓库直连通道，push 完立刻能查到新版。", "items": [{"tag": "新增", "title": "直连仓库原文", "desc": "不吃 CDN 的 12 小时缓存，发版即生效。"}, {"tag": "修复", "title": "安装按钮指向安装页", "desc": "命中接口通道时仍打开脚本安装页。"}]},
     '1.14.55':{"date": "2026-12-12", "summary": "打开工作台一律停在「今天」，不再接着上次翻到的旧日期。", "items": [{"tag": "修复", "title": "打开就是今天", "desc": "以前会停在 12-07 这类旧日期，让人以为当天登记丢了。"}, {"tag": "修复", "title": "跨天自动跟到新的一天", "desc": "标签页开着过夜，点开工作台自动跳到当天。"}, {"tag": "优化", "title": "手动点过的日期不被抢走", "desc": "本次使用里自己点过日期，跨天也不弹走。"}]},
     '1.14.54':{"date": "2026-12-10", "summary": "修「不校验版本、不弹更新」：补上篡改猴跨域授权（@connect）、检查改并发、全失败 60 秒重试，并把「忽略此版本」的旧记录一并作废。", "items": [{"tag": "修复", "title": "补上跨域授权，更新检查不再被拦", "desc": "补 @connect：篡改猴不会再拦更新请求，这是「从来不检查版本」的根因。"}, {"tag": "修复", "title": "油猴请求失败时改走普通请求", "desc": "两条路都断才判定失败。"}, {"tag": "优化", "title": "三路改并发，谁有新版用谁", "desc": "任何一路拿到更高版本就弹提示，最多等 8 秒。"}, {"tag": "修复", "title": "「稍后更新」的记录不再把自己锁死", "desc": "忽略记录低于等于本地版本时自动作废。"}, {"tag": "优化", "title": "全部失败 60 秒后自动重试", "desc": "不再死等 5 分钟。"}]},
@@ -5352,9 +5361,11 @@ OWB_CHANGELOG_END */
     try{ applyPageRect(); }catch(e){}
     try{ setEntryActive(true); }catch(e){}
     pageState.openedAt=Date.now();
-    state.tab = state.tab || (function(){ try{ return storeGet('owb_tab_v1','reg')||'reg'; }catch(e){ return 'reg'; } })();
-    /* 回到上次停留的页签（以前每次都跳回「今日登记」） */
-    try{ switchTab(state.tab); }catch(e){}
+    /* 每次打开都落在「今日登记」：以前会恢复上次停留的页签（停在工时文本/日报成品），
+       进来第一眼看到的不是当天登记，容易以为数据没进来。 */
+    state.tab='reg';
+    try{ storeSet('owb_tab_v1','reg'); }catch(e){}
+    try{ switchTab('reg'); }catch(e){}
     /* 跨天还开着标签页：自动跟到新的「今天」；用户本次手动点过日期的就不动 */
     try{ if(!state.dayPicked && viewDay()!==todayStr()) setViewDay(todayStr(), true); }catch(e){}
     /* 打开前先确认当前门户：刚切了门户就直接按新门户显示，不等 8 秒轮询 */
