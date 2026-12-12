@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.54
+// @version      1.14.55
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -28,6 +28,15 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.55": {
+    "date": "2026-12-12",
+    "summary": "打开工作台一律停在「今天」：以前会接着上次翻到的旧日期（比如停在 12-07），让人以为当天的登记没了；现在登录/刷新后日期就是当天，跨天还开着标签页也会自动跳回今天。",
+    "items": [
+      {"tag":"修复","title":"打开就是今天","desc":"以前会把上次翻到的旧日期记下来，下次登录直接停在 12-07 这种日子。现在打开工作台、刷新页面、重新登录都默认当天日期，日历里今天始终高亮。"},
+      {"tag":"修复","title":"跨天自动跳到新的一天","desc":"标签页开着放到第二天，点开工作台会自动跟到新的当天，不会还停在昨天。"},
+      {"tag":"优化","title":"自己点过的日期不会被抢走","desc":"只要你在本次使用里手动点过日期（比如回看昨天补登记），当天就算跨天也不会把你从那个日期弹走。"}
+    ]
+  },
   "1.14.54": {
     "date": "2026-12-10",
     "summary": "修「不校验版本、不弹更新」：补上篡改猴跨域授权（@connect）、检查改并发、全失败 60 秒重试，并把「忽略此版本」的旧记录一并作废。",
@@ -291,8 +300,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.54';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.54'; }
+      return v?String(v):'1.14.55';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.55'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -460,6 +469,7 @@ OWB_CHANGELOG_END */
   var INSTALL_WATCH_T=0, INSTALL_WATCH_UNTIL=0;
   /* 本地更新说明：脚本装好后直接展示，不依赖网络；与头部 OWB_CHANGELOG 注释保持一致 */
   var CHANGELOGS={
+    '1.14.55':{"date": "2026-12-12", "summary": "打开工作台一律停在「今天」，不再接着上次翻到的旧日期。", "items": [{"tag": "修复", "title": "打开就是今天", "desc": "以前会停在 12-07 这类旧日期，让人以为当天登记丢了。"}, {"tag": "修复", "title": "跨天自动跟到新的一天", "desc": "标签页开着过夜，点开工作台自动跳到当天。"}, {"tag": "优化", "title": "手动点过的日期不被抢走", "desc": "本次使用里自己点过日期，跨天也不弹走。"}]},
     '1.14.54':{"date": "2026-12-10", "summary": "修「不校验版本、不弹更新」：补上篡改猴跨域授权（@connect）、检查改并发、全失败 60 秒重试，并把「忽略此版本」的旧记录一并作废。", "items": [{"tag": "修复", "title": "补上跨域授权，更新检查不再被拦", "desc": "补 @connect：篡改猴不会再拦更新请求，这是「从来不检查版本」的根因。"}, {"tag": "修复", "title": "油猴请求失败时改走普通请求", "desc": "两条路都断才判定失败。"}, {"tag": "优化", "title": "三路改并发，谁有新版用谁", "desc": "任何一路拿到更高版本就弹提示，最多等 8 秒。"}, {"tag": "修复", "title": "「稍后更新」的记录不再把自己锁死", "desc": "忽略记录低于等于本地版本时自动作废。"}, {"tag": "优化", "title": "全部失败 60 秒后自动重试", "desc": "不再死等 5 分钟。"}]},
     '1.14.53':{"date": "2026-12-10", "summary": "侧栏入口改成直接克隆门户自己的菜单行，选中态借用门户自己的选中 class —— 灰底、橙字、左侧橙竖条全部由门户 CSS 画出来，和原生的「计划管理」完全一致。", "items": [{"tag": "修复", "title": "选中态的左侧橙竖条出来了", "desc": "按取数宝后台助手的做法：克隆门户现成的一行当入口，选中时只切换门户自己的选中 class，竖条、灰底、橙字都由门户 CSS 画。"}, {"tag": "修复", "title": "入口缩进与行高和原生对齐", "desc": "克隆行继承原生 class 与内联样式，图标列、文字列、行高、内边距不再靠测量估算。"}, {"tag": "修复", "title": "普通态 hover 用门户原生效果", "desc": "克隆入口不再用内联背景覆盖 hover。"}]},
     '1.14.52':{"date": "2026-12-10", "summary": "按取数宝后台助手的做法改了一批日常使用上的小毛病：切到别的页面自动退出、入口位置固定、记住上次页签和日期、抓取失败能重试。", "items": [{"tag": "修复", "title": "切到别的模块时自动退出", "desc": "以前点了左侧别的菜单，日报工作台还盖在新页面上。现在按地址路径判断：真换了模块就自动收起；翻页只改地址参数时不收起，不会影响抓取。"}, {"tag": "修复", "title": "入口不再上下跳", "desc": "以前入口跟着「参数管理」那一层插，计划中心展开或收起时层级变了，入口就换位置。现在固定贴在侧栏菜单最末尾。"}, {"tag": "优化", "title": "记住上次的页签和日期", "desc": "重新打开回到你上次停的地方，日期也保留，不用每天重新点回昨天。"}, {"tag": "优化", "title": "抓取失败能看懂也能重试", "desc": "失败时直接写清原因，并给一个「重试」按钮，同时显示上次成功的时间；不再是空白或停在旧数据上让人猜。"}, {"tag": "优化", "title": "选中态去掉多余的两道蓝边", "desc": "对照原生的「运行记录」选中样式：只有灰底、橙字和左侧 3px 橙竖条，没有上下蓝边。这一版按原生对齐。"}]},
@@ -2493,8 +2503,10 @@ OWB_CHANGELOG_END */
     base.setDate(base.getDate()+n);
     return dayOf(base.getTime());
   }
-  function setViewDay(d){
+  function setViewDay(d, auto){
     state.viewDay=String(d||'').slice(0,10);
+    /* auto=脚本自己在「跟到今天」时调的，不算用户手动选过；用户点日历/预约/今天 才算选过 */
+    if(!auto) state.dayPicked=true;
     try{ storeSet('owb_day_v1', state.viewDay); }catch(e){}
     try{ renderRecords(); renderWorklog(); }catch(e){}
     scrollRegTop();
@@ -5321,6 +5333,8 @@ OWB_CHANGELOG_END */
     state.tab = state.tab || (function(){ try{ return storeGet('owb_tab_v1','reg')||'reg'; }catch(e){ return 'reg'; } })();
     /* 回到上次停留的页签（以前每次都跳回「今日登记」） */
     try{ switchTab(state.tab); }catch(e){}
+    /* 跨天还开着标签页：自动跟到新的「今天」；用户本次手动点过日期的就不动 */
+    try{ if(!state.dayPicked && viewDay()!==todayStr()) setViewDay(todayStr(), true); }catch(e){}
     /* 打开前先确认当前门户：刚切了门户就直接按新门户显示，不等 8 秒轮询 */
     try{ portalProbe(); }catch(e){}
     try{ renderBanner(state.lastScrape); renderScrapeInfo(state.lastScrape||null); }catch(e){}
@@ -6848,8 +6862,10 @@ OWB_CHANGELOG_END */
   mountRoot();
   bind();
   watchPageExit();
-  /* 恢复上次查看的日期（以前每次打开都回到今天，翻旧账要重新点日历） */
-  try{ var _sd=storeGet('owb_day_v1',''); if(_sd) setViewDay(_sd); }catch(e){}
+  /* 打开工作台一律先落到「今天」：以前会恢复上次翻到的旧日期（例如停在 12-07），
+     让人误以为当天的登记没了。现在登录、刷新、重新打开都是当天；
+     本次使用里用户自己点过日期才保留（state.dayPicked）。 */
+  try{ storeSet('owb_day_v1', todayStr()); setViewDay(todayStr(), true); }catch(e){}
   /* 刚更新完脚本：先弹更新说明（本地判断，不联网、不操作页面） */
   setTimeout(function(){ checkInstalledUpdate(); }, 1200);
   /* 常驻监听：不管是否点过「前往更新」，只要本页开着时被别的页面写入了更新后的版本，就自动刷新 */
