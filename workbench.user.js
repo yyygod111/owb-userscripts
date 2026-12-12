@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.58
+// @version      1.14.59
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.59": {
+    "date": "2026-12-12",
+    "summary": "日报文案再收一版：工作内容去掉「自动监测」「取数执行/数据入库」这些内部字段名，问题/风险只留具体失败原因。",
+    "items": [
+      {"tag":"优化","title":"工作内容不再出现「自动监测」","desc":"改写成「日常运维：处理「任务名」（店铺）报错，已定位原因并跟进重试」，不再带「自动监测计划」「取数执行、数据入库」字样。"},
+      {"tag":"修复","title":"问题/风险只写具体失败原因","desc":"不再把「取数执行失败、数据入库失败」这类状态列当成错误写进去，只保留「具体报错：连接器【X】；失败原因：Y」；确实没抓到原因时才写「具体报错未返回」。"}
+    ]
+  },
   "1.14.58": {
     "date": "2026-12-12",
     "summary": "工时/日报的文案重写：工作内容写「做了什么」，问题/风险只写具体报错明细，去掉「取数执行：运行失败；数据入库：失败；具体报错：连接器：…」这种重复堆叠。",
@@ -327,8 +335,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.58';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.58'; }
+      return v?String(v):'1.14.59';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.59'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -5574,7 +5582,7 @@ OWB_CHANGELOG_END */
             : (r.ticket?'<span class="owb-badge" style="background:#eef2ff;color:#4338ca" title="'+esc(r.ticket)+'">工单'+(r.ticketStatus?(' · '+esc(r.ticketStatus)):'')+'</span>':''))+
           '<span class="owb-hours">工时 <b>'+fmtHours(r.hours)+'</b> h</span></div>'+
           '<div class="owb-content">'+esc(contentText(r)||'（未填工作内容）')+'</div>'+
-          ((r.auto && !r.err)?('<div class="owb-err miss">'+(r.ticket?'已关联工单「'+(r.ticket.length>18?r.ticket.slice(0,18)+'…':r.ticket)+'」，但工单里也没有「错误详情」· 点「编辑」可手填':'报错明细接口未返回 · 点「编辑」可手填，或点「诊断」把结果发我')+'</div>'):'')+
+          ((r.auto && !r.err)?('<div class="owb-err miss">'+(r.ticket?'已关联工单「'+(r.ticket.length>18?r.ticket.slice(0,18)+'…':r.ticket)+'」，但工单里也没有「错误详情」· 点「编辑」可手填':'点「编辑」可手填具体报错，或点「诊断」把结果发我')+'</div>'):'')+
           (risk?'<div class="owb-risk">'+esc(risk)+'</div>':'')+
           (r.note?'<div class="owb-risk" style="background:#eef7f2;border-color:#cfeade;color:#0f7a59">'+esc(r.note)+'</div>':'')+
           '<div class="owb-card-foot"><select class="owb-st owb-st-pick owb-st-'+esc(r.status)+'" data-st="'+esc(r.status)+'" title="点这里改处理状态（选项与日报一致）">'+statusOptions(r.status)+'</select>'+
@@ -5654,7 +5662,7 @@ OWB_CHANGELOG_END */
     }
     return out.join('、');
   }
-  /* 工作内容：写「我做了什么」，不再只是把计划名和「失败」糊在一起 */
+  /* 工作内容：写「我做了什么」，只说在处理哪个任务的报错，不写「自动监测」「取数执行」这类内部字段名 */
   function contentText(r){
     if(!r) return '';
     var c=String(r.content||'');
@@ -5663,26 +5671,24 @@ OWB_CHANGELOG_END */
       if(!nm){
         var m=/计划「([^」]+)」/.exec(c); if(m) nm=m[1];
       }
-      var cols=[];
-      if(/取数执行/.test(r.risk||c)) cols.push('取数执行');
-      if(/数据入库/.test(r.risk||c)) cols.push('数据入库');
-      var colTxt=cols.length?cols.join('、'):'执行';
-      return '日常运维：处理「'+(nm||'自动监测计划')+'」'+(shop?('（'+shop+'）'):'')+
-             '自动监测计划「'+colTxt+'」失败，已定位报错原因并跟进重试';
+      return '日常运维：处理「'+(nm||'任务')+'」'+(shop?('（'+shop+'）'):'')+
+             '报错，已定位原因并跟进重试';
     }
     return c;
   }
-  /* 问题/风险：只讲具体报错，状态列合并去重，不再「失败；失败；具体报错」叠三遍 */
+  /* 问题/风险：只写「具体失败原因」。
+     以前会把「取数执行失败、数据入库失败」这类列状态也塞进来，领导看不出到底错在哪，
+     现在只留报错明细（连接器 + 失败原因），确实抓不到明细时才提示去补填。 */
   function riskLine(r){
     if(!r) return '';
-    var cols=failColTxt(r.risk);
     var e=errClean(r.err);
-    var out=[];
-    if(cols && cols!=='-') out.push(cols);
-    /* 有连接器时才写「具体报错：」，只有失败原因的直接接在后面，避免「具体报错：失败原因：」 */
-    if(e) out.push(/^连接器/.test(e)?('具体报错：'+e):e);
-    if(!out.length && r.risk) out.push(String(r.risk).trim());
-    return out.join('；');
+    if(e) return '具体报错：'+e;
+    var raw=String(r.risk||'').replace(/具体报错[\s\S]*/,'').trim();
+    /* 手工/工单记录：用户自己写的风险原样保留 */
+    if(!r.auto) return raw;
+    /* 自动记录且只抓到列状态（取数执行/数据入库失败）：说明接口没给原因，别再拿状态冒充错误 */
+    if(raw) return '具体报错未返回';
+    return '';
   }
 
   function buildWorklog(mode){
