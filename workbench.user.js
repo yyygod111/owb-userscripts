@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.59
+// @version      1.14.60
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.60": {
+    "date": "2026-12-12",
+    "summary": "问题/风险只写失败原因本身：连接器名不再当「具体报错」，也不再重复「具体报错 / 失败原因」两个标签。",
+    "items": [
+      {"tag":"修复","title":"连接器名不再当报错","desc":"连接器只是任务用的取数组件（如「生意参谋-新版市场排行商品」），不是错误内容，已从问题/风险里去掉。"},
+      {"tag":"优化","title":"一句话就是失败原因","desc":"问题/风险直接写「平台页面出现风控滑块验证码，请您稍后重试」，不再套「具体报错：…失败原因：…」两层标签。"}
+    ]
+  },
   "1.14.59": {
     "date": "2026-12-12",
     "summary": "日报文案再收一版：工作内容去掉「自动监测」「取数执行/数据入库」这些内部字段名，问题/风险只留具体失败原因。",
@@ -335,8 +343,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.59';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.59'; }
+      return v?String(v):'1.14.60';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.60'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -1052,7 +1060,7 @@ OWB_CHANGELOG_END */
     return a.join(' · ');
   }
 
-  /* ============ 具体报错（连接器 / 失败原因） ============ */
+  /* ============ 失败原因解析（连接器 / 失败原因） ============ */
   /* 把门户浮层里那段「连接器：xxx  失败原因：xxx」整理成一行 */
   function parseErrTxt(t){
     t=String(t==null?'':t).replace(/\u00a0/g,' ').replace(/[\t ]+/g,' ').replace(/\s*\n\s*/g,' ').trim();
@@ -4343,7 +4351,7 @@ OWB_CHANGELOG_END */
       <div class="owb-row"><label class="owb-fld"><span>任务分类</span><select id="e-taskType"><option>日常任务</option><option>实时任务</option><option>回溯任务</option></select></label>
         <label class="owb-fld"><span>日报分类</span><select id="e-category"><option>连接器异常</option><option>店铺异常</option><option>平台异常</option></select></label></div>
       <label class="owb-fld"><span>问题 / 风险</span><textarea id="e-risk" rows="3"></textarea></label>
-      <label class="owb-fld"><span>具体报错（连接器 / 失败原因）</span><textarea id="e-err" rows="2" placeholder="自动监测抓到会填在这里，也可手工补充"></textarea></label>
+      <label class="owb-fld"><span>失败原因</span><textarea id="e-err" rows="2" placeholder="自动抓到的报错会填在这里，也可手工补充"></textarea></label>
       <div class="owb-form-act"><button type="button" class="owb-mini" id="owb-edit-cancel">取消</button><button type="submit" class="owb-mini pri">保存修改</button></div>
     </form>
   </div></div>
@@ -5582,7 +5590,7 @@ OWB_CHANGELOG_END */
             : (r.ticket?'<span class="owb-badge" style="background:#eef2ff;color:#4338ca" title="'+esc(r.ticket)+'">工单'+(r.ticketStatus?(' · '+esc(r.ticketStatus)):'')+'</span>':''))+
           '<span class="owb-hours">工时 <b>'+fmtHours(r.hours)+'</b> h</span></div>'+
           '<div class="owb-content">'+esc(contentText(r)||'（未填工作内容）')+'</div>'+
-          ((r.auto && !r.err)?('<div class="owb-err miss">'+(r.ticket?'已关联工单「'+(r.ticket.length>18?r.ticket.slice(0,18)+'…':r.ticket)+'」，但工单里也没有「错误详情」· 点「编辑」可手填':'点「编辑」可手填具体报错，或点「诊断」把结果发我')+'</div>'):'')+
+          ((r.auto && !r.err)?('<div class="owb-err miss">'+(r.ticket?'已关联工单「'+(r.ticket.length>18?r.ticket.slice(0,18)+'…':r.ticket)+'」，但工单里也没有「错误详情」· 点「编辑」可手填':'点「编辑」可手填失败原因，或点「诊断」把结果发我')+'</div>'):'')+
           (risk?'<div class="owb-risk">'+esc(risk)+'</div>':'')+
           (r.note?'<div class="owb-risk" style="background:#eef7f2;border-color:#cfeade;color:#0f7a59">'+esc(r.note)+'</div>':'')+
           '<div class="owb-card-foot"><select class="owb-st owb-st-pick owb-st-'+esc(r.status)+'" data-st="'+esc(r.status)+'" title="点这里改处理状态（选项与日报一致）">'+statusOptions(r.status)+'</select>'+
@@ -5621,22 +5629,24 @@ OWB_CHANGELOG_END */
   function kindOf(r){ return (r && r.kind==='ticket') ? '工单' : '运维'; }
 
   /* ---------- 文案整理：把「机器拼出来的字符串」写成一句人话 ---------- */
-  /* 具体报错：拼成「连接器【X】；失败原因：Y」，去掉重复的「具体报错：」和各种括号混用 */
-  function errClean(e){
-    e=String(e==null?'':e).replace(/\u00a0/g,' ').replace(/\s+/g,' ').trim();
-    if(!e) return '';
-    e=e.replace(/^具体报错\s*[:：]\s*/,'');
-    var mw=/失败原因\s*[:：]\s*([\s\S]+)$/.exec(e) || /错误原因\s*[:：]\s*([\s\S]+)$/.exec(e) || /异常原因\s*[:：]\s*([\s\S]+)$/.exec(e);
+  /* 失败原因：只取「原因」本身。
+     连接器只是这张计划用的取数组件名，不是错误内容，不能当「具体报错」写进日报；
+     「具体报错」和「失败原因」也是同一件事，只说一遍就够。 */
+  function errReason(e){
+    var s=String(e==null?'':e).replace(/\u00a0/g,' ').replace(/\s+/g,' ').trim();
+    if(!s) return '';
+    s=s.replace(/^具体报错\s*[:：]\s*/,'');
+    var mw=/失败原因\s*[:：]\s*([\s\S]+)$/.exec(s) || /错误原因\s*[:：]\s*([\s\S]+)$/.exec(s) || /异常原因\s*[:：]\s*([\s\S]+)$/.exec(s);
     var why=mw?mw[1].trim():'';
-    var head=mw?e.slice(0,mw.index):e;
-    var conn='';
-    var mc=/连接器\s*[:：]\s*([\[【]([^\]】]+)[\]】]|[^；;]+)/.exec(head);
-    if(mc) conn=String(mc[2]||mc[1]||'').replace(/[\[\]【】]/g,'').trim();
-    if(!why && !conn) return e;
-    var out=[];
-    if(conn) out.push('连接器【'+conn+'】');
-    if(why) out.push('失败原因：'+why);
-    return out.join('；');
+    if(!why){
+      /* 没有「失败原因」字段时，把连接器那一段剥掉，剩下的话才是错误 */
+      why=s.replace(/连接器\s*[:：]\s*([\[【][^\]】]*[\]】]|[^；;，,]+)\s*[；;，,]?/g,'')
+             .replace(/^[；;，,、:\s]+|[；;，,、\s]+$/g,'').trim();
+    }
+    if(!why) return '';
+    /* 平台原文常是「风控滑块验证码-请您稍后重试」，把中间那根横线顺成人话 */
+    why=why.replace(/([\u4e00-\u9fa5])\s*[-—–]\s*(?=[\u4e00-\u9fa5])/g,'$1，');
+    return why;
   }
   /* 失败列：把「取数执行：运行失败；1、数据入库：失败」归一成「取数执行失败、数据入库失败」 */
   function failColTxt(risk){
@@ -5676,18 +5686,18 @@ OWB_CHANGELOG_END */
     }
     return c;
   }
-  /* 问题/风险：只写「具体失败原因」。
-     以前会把「取数执行失败、数据入库失败」这类列状态也塞进来，领导看不出到底错在哪，
-     现在只留报错明细（连接器 + 失败原因），确实抓不到明细时才提示去补填。 */
+  /* 问题/风险：只写「失败原因」本身。
+     以前写成「具体报错：连接器【X】；失败原因：Y」——连接器不是错误、两个标签又是一回事，
+     现在只留原因一句话；连原因都没抓到才说「报错原因未返回」。 */
   function riskLine(r){
     if(!r) return '';
-    var e=errClean(r.err);
-    if(e) return '具体报错：'+e;
+    var why=errReason(r.err);
+    if(why) return why;
     var raw=String(r.risk||'').replace(/具体报错[\s\S]*/,'').trim();
     /* 手工/工单记录：用户自己写的风险原样保留 */
     if(!r.auto) return raw;
-    /* 自动记录且只抓到列状态（取数执行/数据入库失败）：说明接口没给原因，别再拿状态冒充错误 */
-    if(raw) return '具体报错未返回';
+    /* 自动记录且只抓到列状态（取数执行/数据入库失败）：接口没给原因，别拿状态冒充错误 */
+    if(raw) return '报错原因未返回';
     return '';
   }
 
