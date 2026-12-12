@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.55
+// @version      1.14.56
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -21,6 +21,7 @@
 // @connect      fastly.jsdelivr.net
 // @connect      cdn.jsdelivr.net
 // @connect      raw.githubusercontent.com
+// @connect      api.github.com
 // @connect      127.0.0.1
 // @connect      10.20.2.61
 // @run-at       document-end
@@ -28,6 +29,15 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.56": {
+    "date": "2026-12-12",
+    "summary": "更新检查加一条「一推送就能看到」的直连通道：直接读 GitHub 仓库原文，不再被 CDN 的 12 小时缓存和托管页是否重新部署卡住。",
+    "items": [
+      {"tag":"修复","title":"为什么之前没弹出更新","desc":"脚本一直在查版本，但查的是托管页和两个 CDN 节点，它们都还答「1.14.54」，于是判定已是最新。不是没检查，是新版没上到任何一个能立刻答话的地址。"},
+      {"tag":"新增","title":"直连 GitHub 仓库原文","desc":"新增一条 api.github.com 的原始文件通道，push 完立刻就是最新，不吃 CDN 分支缓存。以后发版不用再等我另外去重新部署托管页。"},
+      {"tag":"修复","title":"「前往更新」不会被带到接口地址","desc":"命中的是 GitHub 通道时，按钮仍打开脚本安装页，不会把接口 JSON 甩给人。"}
+    ]
+  },
   "1.14.55": {
     "date": "2026-12-12",
     "summary": "打开工作台一律停在「今天」：以前会接着上次翻到的旧日期（比如停在 12-07），让人以为当天的登记没了；现在登录/刷新后日期就是当天，跨天还开着标签页也会自动跳回今天。",
@@ -300,8 +310,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.55';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.55'; }
+      return v?String(v):'1.14.56';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.56'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -469,6 +479,7 @@ OWB_CHANGELOG_END */
   var INSTALL_WATCH_T=0, INSTALL_WATCH_UNTIL=0;
   /* 本地更新说明：脚本装好后直接展示，不依赖网络；与头部 OWB_CHANGELOG 注释保持一致 */
   var CHANGELOGS={
+    '1.14.56':{"date": "2026-12-12", "summary": "更新检查加 GitHub 仓库直连通道，push 完立刻能查到新版。", "items": [{"tag": "新增", "title": "直连仓库原文", "desc": "不吃 CDN 的 12 小时缓存，发版即生效。"}, {"tag": "修复", "title": "安装按钮指向安装页", "desc": "命中接口通道时仍打开脚本安装页。"}]},
     '1.14.55':{"date": "2026-12-12", "summary": "打开工作台一律停在「今天」，不再接着上次翻到的旧日期。", "items": [{"tag": "修复", "title": "打开就是今天", "desc": "以前会停在 12-07 这类旧日期，让人以为当天登记丢了。"}, {"tag": "修复", "title": "跨天自动跟到新的一天", "desc": "标签页开着过夜，点开工作台自动跳到当天。"}, {"tag": "优化", "title": "手动点过的日期不被抢走", "desc": "本次使用里自己点过日期，跨天也不弹走。"}]},
     '1.14.54':{"date": "2026-12-10", "summary": "修「不校验版本、不弹更新」：补上篡改猴跨域授权（@connect）、检查改并发、全失败 60 秒重试，并把「忽略此版本」的旧记录一并作废。", "items": [{"tag": "修复", "title": "补上跨域授权，更新检查不再被拦", "desc": "补 @connect：篡改猴不会再拦更新请求，这是「从来不检查版本」的根因。"}, {"tag": "修复", "title": "油猴请求失败时改走普通请求", "desc": "两条路都断才判定失败。"}, {"tag": "优化", "title": "三路改并发，谁有新版用谁", "desc": "任何一路拿到更高版本就弹提示，最多等 8 秒。"}, {"tag": "修复", "title": "「稍后更新」的记录不再把自己锁死", "desc": "忽略记录低于等于本地版本时自动作废。"}, {"tag": "优化", "title": "全部失败 60 秒后自动重试", "desc": "不再死等 5 分钟。"}]},
     '1.14.53':{"date": "2026-12-10", "summary": "侧栏入口改成直接克隆门户自己的菜单行，选中态借用门户自己的选中 class —— 灰底、橙字、左侧橙竖条全部由门户 CSS 画出来，和原生的「计划管理」完全一致。", "items": [{"tag": "修复", "title": "选中态的左侧橙竖条出来了", "desc": "按取数宝后台助手的做法：克隆门户现成的一行当入口，选中时只切换门户自己的选中 class，竖条、灰底、橙字都由门户 CSS 画。"}, {"tag": "修复", "title": "入口缩进与行高和原生对齐", "desc": "克隆行继承原生 class 与内联样式，图标列、文字列、行高、内边距不再靠测量估算。"}, {"tag": "修复", "title": "普通态 hover 用门户原生效果", "desc": "克隆入口不再用内联背景覆盖 hover。"}]},
@@ -551,7 +562,10 @@ OWB_CHANGELOG_END */
      多路兜底（任一可达即可）：GitHub 仓库走 jsDelivr、备用节点、WorkBuddy 托管。
      也可用油猴菜单「设置更新检查地址」单独覆盖（优先级最高）。 */
   var UPDATE_MIRRORS=[
-    /* WorkBuddy 托管放第一位：它是我们每次发布时同步更新的，没有 CDN 分支缓存，
+    /* GitHub API 直读仓库原文放第一位：只要仓库 push 完，这条立刻就是最新，没有 CDN 分支缓存，
+       也不依赖我另外去重新部署托管页。原理上是「我发版 → 所有电脑下一次检查就能看到」。 */
+    'https://api.github.com/repos/yyygod111/owb-userscripts/contents/workbench.user.js?ref=main',
+    /* WorkBuddy 托管：每次发布时同步更新，没有 CDN 分支缓存。
        jsDelivr 对 @main 有最长 12 小时的缓存，常把新版误判成「已是最新」。 */
     'https://owb-userscript.app.workbuddy.host/workbench.user.js?sharecode=AR2FXIOUJM',
     'https://gcore.jsdelivr.net/gh/yyygod111/owb-userscripts@main/workbench.user.js',
@@ -614,11 +628,16 @@ OWB_CHANGELOG_END */
     for(var i=0;i<n;i++){ var p=x[i]||0,q=y[i]||0; if(p>q) return true; if(p<q) return false; }
     return false;
   }
+  /* 不带 CDN 缓存、能直接拿到仓库原文的那条通道 */
+  function isApiSource(u){ return /api\.github\.com\/repos\//i.test(String(u||'')); }
   function readRemoteVersion(url, cb){
     /* 门户是 https，更新地址常常是本机端口或 http，普通 fetch 会被
        「混合内容 + 跨域」两道一起拦掉，所以优先用油猴自己的跨域请求；
        拿不到再退回 pageFetch（同源地址时仍可用）。 */
-    var u=url+(url.indexOf('?')>=0?'&':'?')+'_v='+Date.now();
+    var isApi=isApiSource(url);
+    /* GitHub API 不接受乱加参数，而且它本身不吃浏览器缓存，所以这条不加时间戳 */
+    var u=isApi?url:(url+(url.indexOf('?')>=0?'&':'?')+'_v='+Date.now());
+    var hdrs=isApi?{'Cache-Control':'no-cache','Accept':'application/vnd.github.raw'}:{'Cache-Control':'no-cache'};
     var called=false;
     function once(v){ if(called) return; called=true; cb(v||{version:'',logs:{}}); }
     function done(text){
@@ -635,7 +654,7 @@ OWB_CHANGELOG_END */
       if(typeof GM_xmlhttpRequest==='function'){
         GM_xmlhttpRequest({
           method:'GET', url:u, timeout:6000,
-          headers:{'Cache-Control':'no-cache'},
+          headers:hdrs,
           onload:function(r){ done(r&&r.responseText); },
           /* 油猴没给 @connect 授权、或对方跨域头缺失时都会走到这里 —— 再试一次普通请求，
              别把它当成「连不上」，否则一台电脑会永远收不到更新 */
@@ -797,7 +816,10 @@ OWB_CHANGELOG_END */
       if(finished) return; finished=true;
       var ig=''; try{ ig=storeGet(KEY_UPDATE_IGNORE,''); }catch(e){}
       if(best.version && verGreater(best.version,VER) && ig!==best.version){
-        showUpdatePopup(best.version,best.url,best.logs);
+        /* 「前往更新」要打开脚本安装页：如果命中的是 GitHub API 通道，
+           就换成托管安装地址，别把人带到接口 JSON 上去 */
+        var iu=isApiSource(best.url)?updateSourceUrl():best.url;
+        showUpdatePopup(best.version,iu,best.logs);
         return;
       }
       if(force){
