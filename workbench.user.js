@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.57
+// @version      1.14.58
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,15 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.58": {
+    "date": "2026-12-12",
+    "summary": "工时/日报的文案重写：工作内容写「做了什么」，问题/风险只写具体报错明细，去掉「取数执行：运行失败；数据入库：失败；具体报错：连接器：…」这种重复堆叠。",
+    "items": [
+      {"tag":"优化","title":"工作内容改成一句人话","desc":"自动监测的记录不再只写「计划「X」· 店铺 取数执行 + 数据入库失败」，改成「日常运维：处理「X」（店铺）自动监测计划 取数执行、数据入库 失败报错，已定位原因并跟进重试」。"},
+      {"tag":"修复","title":"问题/风险不再重复三遍","desc":"失败列合并成「取数执行失败、数据入库失败」，「1、」这类编号去掉，具体报错单独一段。"},
+      {"tag":"修复","title":"报错明细统一格式","desc":"统一成「连接器【生意参谋-新版市场排行商品】；失败原因：平台页面出现风控滑块验证码-请您稍后重试」，括号不再一会儿方括号一会儿【】。"}
+    ]
+  },
   "1.14.57": {
     "date": "2026-12-12",
     "summary": "每次点开工作台都落在「今日登记」，不再接着上次停留的页签（以前会停在工时文本/日报成品）。",
@@ -318,8 +327,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.57';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.57'; }
+      return v?String(v):'1.14.58';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.58'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -487,6 +496,7 @@ OWB_CHANGELOG_END */
   var INSTALL_WATCH_T=0, INSTALL_WATCH_UNTIL=0;
   /* 本地更新说明：脚本装好后直接展示，不依赖网络；与头部 OWB_CHANGELOG 注释保持一致 */
   var CHANGELOGS={
+    '1.14.58':{"date": "2026-12-12", "summary": "工时/日报文案重写：工作内容写做了什么，问题/风险只留具体报错。", "items": [{"tag": "优化", "title": "工作内容改成一句人话", "desc": "改成「日常运维：处理「X」（店铺）自动监测计划 取数执行、数据入库 失败报错，已定位原因并跟进重试」。"}, {"tag": "修复", "title": "问题/风险去重", "desc": "失败列合并，编号去掉，具体报错统一成「连接器【X】；失败原因：Y」。"}]},
     '1.14.57':{"date": "2026-12-12", "summary": "每次打开都落在「今日登记」，不再恢复上次停留的页签。", "items": [{"tag": "修复", "title": "默认今日登记", "desc": "停过工时文本的话，下次点开也回到今日登记。"}]},
     '1.14.56':{"date": "2026-12-12", "summary": "更新检查加 GitHub 仓库直连通道，push 完立刻能查到新版。", "items": [{"tag": "新增", "title": "直连仓库原文", "desc": "不吃 CDN 的 12 小时缓存，发版即生效。"}, {"tag": "修复", "title": "安装按钮指向安装页", "desc": "命中接口通道时仍打开脚本安装页。"}]},
     '1.14.55':{"date": "2026-12-12", "summary": "打开工作台一律停在「今天」，不再接着上次翻到的旧日期。", "items": [{"tag": "修复", "title": "打开就是今天", "desc": "以前会停在 12-07 这类旧日期，让人以为当天登记丢了。"}, {"tag": "修复", "title": "跨天自动跟到新的一天", "desc": "标签页开着过夜，点开工作台自动跳到当天。"}, {"tag": "优化", "title": "手动点过的日期不被抢走", "desc": "本次使用里自己点过日期，跨天也不弹走。"}]},
@@ -5550,7 +5560,7 @@ OWB_CHANGELOG_END */
     else{
       empty.style.display='none';
       list.innerHTML=rs.slice().reverse().map(function(r){
-        var risk=(r.risk||'').trim();
+        var risk=riskLine(r);
         var isTk=r.kind==='ticket';
         return '<div class="owb-card" data-id="'+esc(r.id)+'" data-jobuuid="'+esc(r.jobUuid||'')+'" data-created="'+esc(r.createdAt||'')+'">'+
           '<div class="owb-card-top"><span class="owb-cust">'+esc(r.customer||'未命名')+'</span>'+
@@ -5563,8 +5573,7 @@ OWB_CHANGELOG_END */
             ? (r.ticketStatus?'<span class="owb-badge" style="background:#eef2ff;color:#4338ca">'+esc(r.ticketStatus)+'</span>':'')
             : (r.ticket?'<span class="owb-badge" style="background:#eef2ff;color:#4338ca" title="'+esc(r.ticket)+'">工单'+(r.ticketStatus?(' · '+esc(r.ticketStatus)):'')+'</span>':''))+
           '<span class="owb-hours">工时 <b>'+fmtHours(r.hours)+'</b> h</span></div>'+
-          '<div class="owb-content">'+esc(r.content||'（未填工作内容）')+'</div>'+
-          (r.err?'<div class="owb-err"><b>具体报错</b>'+esc(r.err)+'</div>':'')+
+          '<div class="owb-content">'+esc(contentText(r)||'（未填工作内容）')+'</div>'+
           ((r.auto && !r.err)?('<div class="owb-err miss">'+(r.ticket?'已关联工单「'+(r.ticket.length>18?r.ticket.slice(0,18)+'…':r.ticket)+'」，但工单里也没有「错误详情」· 点「编辑」可手填':'报错明细接口未返回 · 点「编辑」可手填，或点「诊断」把结果发我')+'</div>'):'')+
           (risk?'<div class="owb-risk">'+esc(risk)+'</div>':'')+
           (r.note?'<div class="owb-risk" style="background:#eef7f2;border-color:#cfeade;color:#0f7a59">'+esc(r.note)+'</div>':'')+
@@ -5603,6 +5612,79 @@ OWB_CHANGELOG_END */
   /* 记录归两大类：工单（工单中心里我创建的人工工单） / 运维（运行记录自动监测报错） */
   function kindOf(r){ return (r && r.kind==='ticket') ? '工单' : '运维'; }
 
+  /* ---------- 文案整理：把「机器拼出来的字符串」写成一句人话 ---------- */
+  /* 具体报错：拼成「连接器【X】；失败原因：Y」，去掉重复的「具体报错：」和各种括号混用 */
+  function errClean(e){
+    e=String(e==null?'':e).replace(/\u00a0/g,' ').replace(/\s+/g,' ').trim();
+    if(!e) return '';
+    e=e.replace(/^具体报错\s*[:：]\s*/,'');
+    var mw=/失败原因\s*[:：]\s*([\s\S]+)$/.exec(e) || /错误原因\s*[:：]\s*([\s\S]+)$/.exec(e) || /异常原因\s*[:：]\s*([\s\S]+)$/.exec(e);
+    var why=mw?mw[1].trim():'';
+    var head=mw?e.slice(0,mw.index):e;
+    var conn='';
+    var mc=/连接器\s*[:：]\s*([\[【]([^\]】]+)[\]】]|[^；;]+)/.exec(head);
+    if(mc) conn=String(mc[2]||mc[1]||'').replace(/[\[\]【】]/g,'').trim();
+    if(!why && !conn) return e;
+    var out=[];
+    if(conn) out.push('连接器【'+conn+'】');
+    if(why) out.push('失败原因：'+why);
+    return out.join('；');
+  }
+  /* 失败列：把「取数执行：运行失败；1、数据入库：失败」归一成「取数执行失败、数据入库失败」 */
+  function failColTxt(risk){
+    var s=String(risk==null?'':risk).replace(/\u00a0/g,' ').replace(/\r?\n+/g,'；').replace(/[ \t]+/g,' ').trim();
+    if(!s) return '';
+    s=s.replace(/具体报错[\s\S]*$/,'');           /* 报错明细单独放，不混在列状态里 */
+    var parts=s.split(/[；;]/), out=[], seen={};
+    for(var i=0;i<parts.length;i++){
+      var p=parts[i].replace(/^\s*\d+\s*[、.．)）]\s*/,'').trim();
+      if(!p) continue;
+      var m=/^(取数执行|数据入库|取数|入库)\s*[:：]\s*(.*)$/.exec(p);
+      var txt;
+      if(m){
+        var col=(m[1]==='取数'||m[1]==='取数执行')?'取数执行':'数据入库';
+        var st=m[2].trim();
+        if(!st || /失败|异常|报错|错误|超时/.test(st)) txt=col+'失败';
+        else if(/运行中|执行中|处理中/.test(st)) txt=col+'处理中';
+        else txt=col+st;
+      }else{
+        txt=p;
+      }
+      if(!seen[txt]){ seen[txt]=1; out.push(txt); }
+    }
+    return out.join('、');
+  }
+  /* 工作内容：写「我做了什么」，不再只是把计划名和「失败」糊在一起 */
+  function contentText(r){
+    if(!r) return '';
+    var c=String(r.content||'');
+    if(r.auto && (r.taskName||c)){
+      var nm=r.taskName||'', shop=r.taskShop||'';
+      if(!nm){
+        var m=/计划「([^」]+)」/.exec(c); if(m) nm=m[1];
+      }
+      var cols=[];
+      if(/取数执行/.test(r.risk||c)) cols.push('取数执行');
+      if(/数据入库/.test(r.risk||c)) cols.push('数据入库');
+      var colTxt=cols.length?cols.join('、'):'执行';
+      return '日常运维：处理「'+(nm||'自动监测计划')+'」'+(shop?('（'+shop+'）'):'')+
+             '自动监测计划「'+colTxt+'」失败，已定位报错原因并跟进重试';
+    }
+    return c;
+  }
+  /* 问题/风险：只讲具体报错，状态列合并去重，不再「失败；失败；具体报错」叠三遍 */
+  function riskLine(r){
+    if(!r) return '';
+    var cols=failColTxt(r.risk);
+    var e=errClean(r.err);
+    var out=[];
+    if(cols && cols!=='-') out.push(cols);
+    /* 有连接器时才写「具体报错：」，只有失败原因的直接接在后面，避免「具体报错：失败原因：」 */
+    if(e) out.push(/^连接器/.test(e)?('具体报错：'+e):e);
+    if(!out.length && r.risk) out.push(String(r.risk).trim());
+    return out.join('；');
+  }
+
   function buildWorklog(mode){
     var rs=dayScoped();
     if(!rs.length) return '';
@@ -5612,8 +5694,9 @@ OWB_CHANGELOG_END */
         var c=r.customer||'未命名', kd=kindOf(r), tt=(kd==='运维'?taskTypeOf(r):''), k=c+'|'+kd+'|'+tt;
         if(!g[k]){ g[k]={cust:c,kind:kd,tt:tt,hours:0,contents:[],risks:[]}; order.push(k); }
         g[k].hours+=num(r.hours);
-        if(r.content) g[k].contents.push((tt&&tt!=='日常任务'?('['+tt+'] '):'')+r.content);
-        var rk=(r.risk||'')+(r.err?((r.risk?'；':'')+'具体报错：'+r.err):'');
+        var ct=contentText(r);
+        if(ct) g[k].contents.push((tt&&tt!=='日常任务'?('['+tt+'] '):'')+ct);
+        var rk=riskLine(r);
         if(rk) g[k].risks.push(rk);
       });
       /* 同一客户先工单，再按 日常 / 实时 / 回溯 排列 */
@@ -5630,10 +5713,10 @@ OWB_CHANGELOG_END */
       }).join('\n');
     }
     return rs.map(function(r){
-      var rk=(r.risk||'')+(r.err?((r.risk?'；':'')+'具体报错：'+r.err):'');
+      var rk=riskLine(r);
       var tt=(kindOf(r)==='运维'?taskTypeOf(r):'');
       return '项目名称：【'+(r.customer||'')+'】\n工作类型：【'+kindOf(r)+'】\n'+
-             '工作内容：【'+(tt&&tt!=='日常任务'?('['+tt+'] '):'')+(r.content||'')+'】\n工时：'+fmtHours(r.hours)+'\n问题/风险：'+rk;
+             '工作内容：【'+(tt&&tt!=='日常任务'?('['+tt+'] '):'')+(contentText(r)||'')+'】\n工时：'+fmtHours(r.hours)+'\n问题/风险：'+rk;
     }).join('\n');
   }
   function renderWorklog(){
@@ -6257,8 +6340,7 @@ OWB_CHANGELOG_END */
       var st=r.status||'处理中';
       if(st==='待客户反馈') todos.push({shop:r.customer||'',content:(r.risk||r.content||'')});
       else{
-        var reason=[]; if(r.risk) reason.push(r.risk);
-        if(r.err) reason.push('具体报错：'+r.err);
+        var reason=[]; var rl=riskLine(r); if(rl) reason.push(rl);
         /* 自动记录的内容是「计划+失败列」，名字里已经带了，不再重复塞进详情 */
         if(!r.auto && r.content && r.content!==r.risk) reason.push(r.content);
         var nm=r.auto?((r.taskName||'')+(r.taskShop?(' · '+r.taskShop):''))
