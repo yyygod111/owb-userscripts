@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.60
+// @version      1.14.61
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.61": {
+    "date": "2026-12-14",
+    "summary": "按客户汇总不再臃肿：工作内容一句话概括，问题/风险去重后编号列出、相同原因标条数。",
+    "items": [
+      {"tag":"优化","title":"工作内容不再逐条重复","desc":"同一客户几十条自动记录合并成「日常运维：处理 N 个任务报错，已定位原因并跟进重试」，不再把每张长任务名和「报错，已定位原因并跟进重试」重复一遍。"},
+      {"tag":"优化","title":"问题/风险编号 + 去重","desc":"相同原因只出现一次并标「（N 条）」，按 1：2：3： 列出；接口给的多天报错不再叠成一坨，日期戳（2026-12-13）去掉。"}
+    ]
+  },
   "1.14.60": {
     "date": "2026-12-12",
     "summary": "问题/风险只写失败原因本身：连接器名不再当「具体报错」，也不再重复「具体报错 / 失败原因」两个标签。",
@@ -343,8 +351,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.60';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.60'; }
+      return v?String(v):'1.14.61';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.61'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -5640,13 +5648,25 @@ OWB_CHANGELOG_END */
     var why=mw?mw[1].trim():'';
     if(!why){
       /* 没有「失败原因」字段时，把连接器那一段剥掉，剩下的话才是错误 */
-      why=s.replace(/连接器\s*[:：]\s*([\[【][^\]】]*[\]】]|[^；;，,]+)\s*[；;，,]?/g,'')
-             .replace(/^[；;，,、:\s]+|[；;，,、\s]+$/g,'').trim();
+      why=s.replace(/连接器\s*[:：]\s*([\[【][^\]】]*[\]】]|[^；;，,]+)\s*[；;，,]?/g,'');
     }
+    if(!why) return '';
+    /* 接口会把多天 / 多个连接器的原因用「；」叠在一起（每条还带日期），全带上就是一坨。
+       日报只留第一条原因，重复次数由汇总层统计。 */
+    var segs=String(why).split(/[；;]/), picked='';
+    for(var i=0;i<segs.length;i++){
+      var p=segs[i].replace(/^(失败原因|错误原因|异常原因)\s*[:：]\s*/,'').trim();
+      if(p && !/^连接器\s*[:：]/.test(p)){ picked=p; break; }
+    }
+    why=picked;
+    if(!why) return '';
+    /* 去掉每条后面的日期戳（2026-12-13） */
+    why=why.replace(/[（(]\s*20\d{2}[-/.年]\d{1,2}[-/.月]\d{1,2}日?\s*[）)]/g,'');
+    why=why.replace(/^[；;，,、:\s]+|[；;，,、\s]+$/g,'').trim();
     if(!why) return '';
     /* 平台原文常是「风控滑块验证码-请您稍后重试」，把中间那根横线顺成人话 */
     why=why.replace(/([\u4e00-\u9fa5])\s*[-—–]\s*(?=[\u4e00-\u9fa5])/g,'$1，');
-    return why;
+    return why.replace(/[。；;]+$/,'');
   }
   /* 失败列：把「取数执行：运行失败；1、数据入库：失败」归一成「取数执行失败、数据入库失败」 */
   function failColTxt(risk){
@@ -5708,12 +5728,22 @@ OWB_CHANGELOG_END */
       var g={},order=[];
       rs.forEach(function(r){
         var c=r.customer||'未命名', kd=kindOf(r), tt=(kd==='运维'?taskTypeOf(r):''), k=c+'|'+kd+'|'+tt;
-        if(!g[k]){ g[k]={cust:c,kind:kd,tt:tt,hours:0,contents:[],risks:[]}; order.push(k); }
-        g[k].hours+=num(r.hours);
-        var ct=contentText(r);
-        if(ct) g[k].contents.push((tt&&tt!=='日常任务'?('['+tt+'] '):'')+ct);
-        var rk=riskLine(r);
-        if(rk) g[k].risks.push(rk);
+        if(!g[k]){ g[k]={cust:c,kind:kd,tt:tt,hours:0,autoN:0,notes:[],risks:{},rorder:[]}; order.push(k); }
+        var v=g[k];
+        v.hours+=num(r.hours);
+        if(r.auto){
+          /* 自动监测记录不再逐条重复「处理「X」报错…」，只数条数，由汇总层一句话概括 */
+          v.autoN++;
+        }else{
+          var ct=contentText(r);
+          if(ct && v.notes.indexOf(ct)<0) v.notes.push(ct);
+        }
+        /* 同一原因只留一条，括号里标出现次数（接口会按天重复给同样的报错） */
+        var why=riskLine(r);
+        if(why){
+          if(!v.risks[why]){ v.risks[why]=0; v.rorder.push(why); }
+          v.risks[why]++;
+        }
       });
       /* 同一客户先工单，再按 日常 / 实时 / 回溯 排列 */
       order.sort(function(a,b){
@@ -5723,10 +5753,22 @@ OWB_CHANGELOG_END */
         return ka-kb;
       });
       return order.map(function(k){
-        var v=g[k];
-        return '项目名称：【'+v.cust+'】\n工作类型：【'+v.kind+'】\n工作内容：【'+v.contents.join('；')+'】\n'+
-               '工时：'+fmtHours(v.hours)+'\n问题/风险：'+v.risks.join('；');
-      }).join('\n');
+        var v=g[k], cont=[];
+        if(v.autoN) cont.push('日常运维：处理 '+v.autoN+' 个任务报错，已定位原因并跟进重试');
+        /* 手工记的内容（补数、巡查、工单进展）保留，去重后最多 3 条 */
+        v.notes.slice(0,3).forEach(function(c){ cont.push(c); });
+        if(v.notes.length>3) cont.push('等 '+v.notes.length+' 项');
+        var risks='无';
+        if(v.rorder.length){
+          risks=v.rorder.map(function(why,i){
+            var n=v.risks[why];
+            return (i+1)+'：'+why+(n>1?('（'+n+' 条）'):'');
+          }).join('\n');
+        }
+        return '项目名称：【'+v.cust+'】\n工作类型：【'+v.kind+'】\n'+
+               '工作内容：【'+(cont.join('；')||'—')+'】\n工时：'+fmtHours(v.hours)+
+               '\n问题/风险：\n'+risks;
+      }).join('\n\n');
     }
     return rs.map(function(r){
       var rk=riskLine(r);
