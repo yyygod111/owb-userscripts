@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.61
+// @version      1.14.62
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,15 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.62": {
+    "date": "2026-12-14",
+    "summary": "修漏登记：同一店铺下不同计划的失败不再被合并，今天几条失败就登记几条。",
+    "items": [
+      {"tag":"修复","title":"同一店铺的多个计划不再并成一条","desc":"以前只要老记录里有相同店铺名，就把今天的新失败算到那条上——同一店铺 3 个不同计划只登 1 条，9 条失败只剩 7 条。现在按「计划名+店铺+运行日」三者精确匹配。"},
+      {"tag":"修复","title":"跨天的同名失败各记各的","desc":"同一计划昨天失败过、今天又失败，会分别登记在各自那天，不再被历史未结案记录吞掉。"},
+      {"tag":"优化","title":"老记录自动补运行日","desc":"早期没写运行日的记录，巡检时补上今天的日期，保证出现在今天的列表里。"}
+    ]
+  },
   "1.14.61": {
     "date": "2026-12-14",
     "summary": "按客户汇总不再臃肿：工作内容一句话概括，问题/风险去重后编号列出、相同原因标条数。",
@@ -351,8 +360,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.61';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.61'; }
+      return v?String(v):'1.14.62';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.62'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -5948,39 +5957,44 @@ OWB_CHANGELOG_END */
   function failTxt(t){ return colKind(t)==='fail'; }
   function okTxt(t){ return colKind(t)==='ok'; }
 
-  /* 同一「计划+店铺」还没结案的自动记录（只在当前门户里找，绝不跨门户复用） */
+  /* 同一「计划+店铺+运行日」还没结案的自动记录（只在当前门户里找，绝不跨门户复用）。
+     关键：绝不能只凭店铺名或「内容包含计划名」去兜底——同一店铺下常有好几条不同计划
+     同时失败（如沐妍假发旗舰店的刘海片/帽子假发/直发片），一兜底就被并成一条，
+     于是当天 9 条失败只登记 7 条。计划名+店铺+日期三者都对上才算同一条。 */
+  function rowDay(row){ return String((row&&row.start)||'').slice(0,10)||todayStr(); }
   function autoOpen(tk, row){
+    var day=rowDay(row);
     for(var i=state.records.length-1;i>=0;i--){
       var r=state.records[i];
       if(!r || !r.auto || r.taskKey!==tk) continue;
       if(!inScope(r)) continue;
       if(stResolved(r.status)) continue;
+      var rd=String(r.runDay||'').slice(0,10);
+      if(rd && rd!==day) continue;          /* 不同运行日的失败各记各的，不跨天合并 */
       return r;
     }
-    /* 老记录的任务号可能是「第N行」这类不稳定值，按计划名/店铺兜底匹配，避免重复登记 */
-    if(row && row.name){
+    /* 只兼容「第N行」这种占位任务名的老记录：taskKey 仍须精确相等，且日期对得上。
+       不再用店铺名猜测——那是漏登记的根源。 */
+    if(row){
       for(var j=state.records.length-1;j>=0;j--){
         var x=state.records[j];
         if(!x || !x.auto || !inScope(x) || stResolved(x.status)) continue;
-        if(x.taskName===row.name || (x.content||'').indexOf(row.name)>=0) return x;
+        if(x.taskKey!==tk || !/^第\d+行$/.test(String(x.taskName||''))) continue;
+        var xd=String(x.runDay||'').slice(0,10);
+        if(xd && xd!==day) continue;
+        return x;
       }
-    }
-    /* 老记录用「第N行」当名字：这次抓到的店铺/计划名串能唯一对上时，直接接管这条老记录 */
-    if(row && row.shop && row.shop.length>6 && row.shop!==row.name){
-      var hits=[];
-      for(var k2=state.records.length-1;k2>=0;k2--){
-        var y=state.records[k2];
-        if(!y || !y.auto || !inScope(y) || stResolved(y.status)) continue;
-        if((y.content||'').indexOf(row.shop)>=0) hits.push(y);
-      }
-      if(hits.length===1) return hits[0];
     }
     return null;
   }
-  function autoAny(tk){
+  function autoAny(tk, day){
     for(var i=state.records.length-1;i>=0;i--){
       var r=state.records[i];
-      if(r && r.auto && inScope(r) && r.taskKey===tk) return r;
+      if(r && r.auto && inScope(r) && r.taskKey===tk){
+        var rd=String(r.runDay||'').slice(0,10);
+        if(day && rd && rd!==day) continue;
+        return r;
+      }
     }
     return null;
   }
@@ -6003,6 +6017,10 @@ OWB_CHANGELOG_END */
     if(exist){
       exist.lastFailAt=Date.now();
       var changed=false;
+      /* 老记录没写运行日 → 补上今天，保证它出现在今天的列表里 */
+      if(!String(exist.runDay||'').slice(0,10) && row.start){
+        exist.runDay=String(row.start).slice(0,10); changed=true;
+      }
       /* 老版本用「第N行」当计划名：这次抓到了真实名称就改名并把关系补上 */
       if(row.name && row.name!==exist.taskName && /^第\d+行$/.test(String(exist.taskName||''))){
         exist.taskKey=tk; exist.taskName=row.name; exist.taskShop=row.shop||exist.taskShop||'';
@@ -6033,8 +6051,9 @@ OWB_CHANGELOG_END */
       }
       return false;
     }
-    /* 防轰炸：同一任务 30 分钟内刚结过案又失败 → 复用原记录标为「复发」，不新增 */
-    var prev=autoAny(tk);
+    /* 防轰炸：同一任务 30 分钟内刚结过案又失败 → 复用原记录标为「复发」，不新增。
+       限定同一天，避免拿前几天结案的记录把今天的新失败吞掉。 */
+    var prev=autoAny(tk, rowDay(row));
     if(prev && prev.resolvedAt && (Date.now()-prev.resolvedAt)<30*60*1000){
       prev.status='处理中'; prev.note=''; prev.resolvedAt=0;
       if(prev.risk0) prev.risk=prev.risk0;
