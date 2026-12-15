@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.74
+// @version      1.14.75
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.75": {
+    "date": "2026-12-15",
+    "summary": "修复14号任务总归到15号：无历史行时沿用已有归档日，新登记立刻拉首次运行时间纠正。",
+    "items": [
+      {"tag":"修复","title":"不再顶到今天","desc":"本批没拉到第一次运行行时，先沿用同任务已有记录的归档日，绝不因今天新建一次运行就把失败登记到今天。"},
+      {"tag":"优化","title":"新失败立刻纠正归档日","desc":"刚登记新失败就马上按 jobUuid 去接口拉第一次运行时间，不等 10 分钟节流；查询失败时下次巡检重试，不再永久停在错误日期。"}
+    ]
+  },
   "1.14.74": {
     "date": "2026-12-15",
     "summary": "修复换电脑后版本更新检查失效：油猴请求多级降级 + 国内托管通道置顶 + 诊断命令。",
@@ -461,8 +469,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.74';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.74'; }
+      return v?String(v):'1.14.75';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.75'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -1737,9 +1745,11 @@ OWB_CHANGELOG_END */
   }
   /* 对未结案、归档日可疑的自动记录，按 jobUuid 拉第一次运行日并纠正。
      归档日已经等于本批算出的首次日时跳过，避免每分钟重复请求。 */
-  function backfillFirstRunDay(cb){
+  function backfillFirstRunDay(cb, urgent){
     try{
-      if(Date.now()-LAST_FIRST_BACKFILL<FIRST_BACKFILL_TTL){ if(cb) cb(); return; }
+      /* urgent=true（刚登记了新失败）时跳过节流，立刻去接口拉第一次运行日——
+         否则这条记录会先显示在今天，要等 10 分钟后才纠正，看着就像「怎么抓都在今天」。 */
+      if(!urgent && Date.now()-LAST_FIRST_BACKFILL<FIRST_BACKFILL_TTL){ if(cb) cb(); return; }
       var todo=(state.records||[]).filter(function(r){
         return r && r.auto && !stResolved(r.status) && inScope(r) &&
                r.jobUuid && !FIRST_DAY_SYNCED[r.id];
@@ -1755,8 +1765,10 @@ OWB_CHANGELOG_END */
               if(day){
                 var od=String(r.runDay||'').slice(0,10);
                 if(od!==day){ r.runDay=day; changed=true; }
+                FIRST_DAY_SYNCED[r.id]=1;      /* 查到了：本次会话不再重复拉 */
               }
-              FIRST_DAY_SYNCED[r.id]=1;        /* 本次会话只拉一次，避免反复请求 */
+              /* 查不到（网络抖动/接口临时失败）时不打标记，下次巡检再试，
+                 否则这条记录会永远停在错误的归档日。 */
               res();
             });
           });
@@ -6317,8 +6329,19 @@ OWB_CHANGELOG_END */
     var tk=row.tk||row.key;
     var cols=rowFailCols(row);
     if(!cols.length) return false;
-    var runDay=String(archiveDay||'').slice(0,10)||
-               String(row.start||'').slice(0,10)||
+    var runDay=String(archiveDay||'').slice(0,10);
+    /* 本批没算出首次运行日时，先看同任务已有记录的归档日（哪怕已结案）：
+       沿用最早那条，绝不因为今天新建一次运行就把失败登记到今天。 */
+    if(!runDay){
+      var earliest='';
+      (state.records||[]).forEach(function(x){
+        if(!x || !x.auto || x.taskKey!==tk || !inScope(x)) return;
+        var rd=String(x.runDay||'').slice(0,10);
+        if(rd && (!earliest || rd<earliest)) earliest=rd;
+      });
+      runDay=earliest;
+    }
+    runDay=runDay||String(row.start||'').slice(0,10)||
                String(row.histDay||'').slice(0,10)||todayStr();
     var col=cols.join(' + ');
     /* 查重按「同任务未结案」：今天的「待运行」行（时间空）与历史那次失败是同一任务，
@@ -6444,6 +6467,7 @@ OWB_CHANGELOG_END */
   }
 
   /* 处理一批行：登记新失败 + 结案已恢复 */
+  var JUST_ADDED_FIRST=0;                    /* 本次巡检是否新登记了失败（供收尾 urgent 拉首次运行日） */
   function monProcessRows(rows, d){
     var added=0, fixed=0;
     /* 归档日 = 这条任务「第一次真正跑完」的日期：
@@ -6498,6 +6522,7 @@ OWB_CHANGELOG_END */
       if(cols.length) { if(monRegister(row, d, arc)) added++; }
       else { if(monResolve(row)) fixed++; }
     });
+    if(added) JUST_ADDED_FIRST=Date.now();
     state.monitor.lastAt=Date.now();
     state.monitor.lastRows=(rows||[]).length;
     saveMon();
@@ -6725,8 +6750,10 @@ OWB_CHANGELOG_END */
         for(var i=0;i<d.rowList.length;i++){ if(rowFailCols(d.rowList[i]).length){ hasFail=true; break; } }
       }
       function done(){
-        /* 顺手按 jobUuid 去接口拉这个任务第一次真正运行的时间，修正归档日 */
-        try{ backfillFirstRunDay(function(){ try{ backfillErrDetails(finish); }catch(e){ finish(); } }); }
+        /* 刚登记了新失败 → 立刻按 jobUuid 去接口拉第一次真正运行的时间修正归档日，
+           不让它先显示在今天；普通巡检走节流版本。 */
+        var urgent=Date.now()-JUST_ADDED_FIRST<30000;
+        try{ backfillFirstRunDay(function(){ try{ backfillErrDetails(finish); }catch(e){ finish(); } }, urgent); }
         catch(e){ try{ backfillErrDetails(finish); }catch(e2){ finish(); } }
       }
       if(hasFail) enrichErrors(d.rowList, done, 8); else done();
