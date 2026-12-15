@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.73
+// @version      1.14.74
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,16 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.74": {
+    "date": "2026-12-15",
+    "summary": "修复换电脑后版本更新检查失效：油猴请求多级降级 + 国内托管通道置顶 + 诊断命令。",
+    "items": [
+      {"tag":"修复","title":"油猴请求多级降级","desc":"带 header 的请求被别的电脑油猴拒绝时，自动去掉 header 重试，再降级普通请求；只认真正带 @version 的脚本原文，限流错误页不再误判。"},
+      {"tag":"优化","title":"国内可达通道置顶","desc":"把能直连的托管地址放第一位，GitHub API（国内常不通/限流）放后面，避免先耗 6 秒超时拖垮检查。"},
+      {"tag":"新增","title":"诊断更新检查命令","desc":"油猴菜单加「诊断更新检查」：一条条实测本地版本来源和每个地址能否读到版本，复制发我即可定位。"},
+      {"tag":"修复","title":"全失败不再静默","desc":"所有通道都连不上时给一次明确提示并 60 秒后重试，不再看起来像「从不检查」。"}
+    ]
+  },
   "1.14.73": {
     "date": "2026-12-15",
     "summary": "归档日按接口拉的「这个任务第一次真正运行时间」为准：双向纠正，并主动按 jobUuid 回溯 30 天补拉。",
@@ -451,8 +461,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.73';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.73'; }
+      return v?String(v):'1.14.74';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.74'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -705,12 +715,12 @@ OWB_CHANGELOG_END */
      多路兜底（任一可达即可）：GitHub 仓库走 jsDelivr、备用节点、WorkBuddy 托管。
      也可用油猴菜单「设置更新检查地址」单独覆盖（优先级最高）。 */
   var UPDATE_MIRRORS=[
-    /* GitHub API 直读仓库原文放第一位：只要仓库 push 完，这条立刻就是最新，没有 CDN 分支缓存，
-       也不依赖我另外去重新部署托管页。原理上是「我发版 → 所有电脑下一次检查就能看到」。 */
-    'https://api.github.com/repos/yyygod111/owb-userscripts/contents/workbench.user.js?ref=main',
-    /* WorkBuddy 托管：每次发布时同步更新，没有 CDN 分支缓存。
-       jsDelivr 对 @main 有最长 12 小时的缓存，常把新版误判成「已是最新」。 */
+    /* 国内可直连的 WorkBuddy 托管放第一位：换台电脑最常见的失效原因就是 GitHub API 连不上
+       （国内网络不通或限流），把它放第一会先耗掉 6 秒超时，拖慢甚至拖垮整次检查。
+       托管地址每次发布同步更新、无 CDN 缓存，是最稳的第一通道。 */
     'https://owb-userscript.app.workbuddy.host/workbench.user.js?sharecode=AR2FXIOUJM',
+    /* GitHub 仓库原文：push 完立即最新，作为托管没及时更新时的兜底；国内可能不通或限流 */
+    'https://api.github.com/repos/yyygod111/owb-userscripts/contents/workbench.user.js?ref=main',
     'https://gcore.jsdelivr.net/gh/yyygod111/owb-userscripts@main/workbench.user.js',
     'https://fastly.jsdelivr.net/gh/yyygod111/owb-userscripts@main/workbench.user.js'
   ];
@@ -790,24 +800,35 @@ OWB_CHANGELOG_END */
     function viaFetch(){
       try{
         pageFetch(u,{cache:'no-store'}).then(function(r){ return r.text(); })
-          .then(done).catch(function(){ once({version:'',logs:{}}); });
+          .then(function(t){ if(t && /@version/i.test(String(t))) done(t); else once({version:'',logs:{}}); })
+          .catch(function(){ once({version:'',logs:{}}); });
       }catch(e){ once({version:'',logs:{}}); }
     }
-    try{
-      if(typeof GM_xmlhttpRequest==='function'){
-        GM_xmlhttpRequest({
-          method:'GET', url:u, timeout:6000,
-          headers:hdrs,
-          onload:function(r){ done(r&&r.responseText); },
-          /* 油猴没给 @connect 授权、或对方跨域头缺失时都会走到这里 —— 再试一次普通请求，
-             别把它当成「连不上」，否则一台电脑会永远收不到更新 */
-          onerror:function(){ viaFetch(); },
-          ontimeout:function(){ viaFetch(); }
-        });
-        return;
-      }
-    }catch(e){}
-    viaFetch();
+    var triedBare=false, triedFetch=false;
+    function gmRequest(withHeaders){
+      try{
+        if(typeof GM_xmlhttpRequest!=='function') return false;
+        var opt={ method:'GET', url:u, timeout:6000,
+          onload:function(r){
+            /* 有内容才算成功；限流/错误页没有 @version，等于没拿到 */
+            if(r && r.responseText && /@version/i.test(String(r.responseText))) done(r.responseText);
+            else retry();
+          },
+          onerror:retry, ontimeout:retry };
+        if(withHeaders) opt.headers=hdrs;
+        GM_xmlhttpRequest(opt);
+        return true;
+      }catch(e){ return false; }
+    }
+    function retry(){
+      /* 依次降级：带 header 的油猴请求 → 不带 header 再试（有的油猴对自定义 header 敏感，
+         一加就失败，换电脑后表现就是「从不弹更新」）→ 普通 fetch → XHR。
+         任一步拿到带 @version 的脚本原文就算成功。 */
+      if(!triedBare && typeof GM_xmlhttpRequest==='function'){ triedBare=true; if(gmRequest(false)) return; }
+      if(!triedFetch){ triedFetch=true; viaFetch(); return; }
+      once({version:'',logs:{}});
+    }
+    if(!gmRequest(true)) viaFetch();
   }
   function openUpdatePage(url){
     if(!/^https?:/i.test(url)) return false;
@@ -970,7 +991,13 @@ OWB_CHANGELOG_END */
         return;
       }
       if(!best.version){
-        /* 全部失败：60 秒后再试一次，不用等下一个 5 分钟 */
+        /* 全部失败：给一次明确提示（换电脑网络不通时，以前是完全静默，看着就像「从不检查」），
+           并 60 秒后再试一次，不用等下一个 5 分钟。同一分钟内不重复打扰。 */
+        var lastWarn=storeGet('owb_upd_warn_at',0);
+        if(Date.now()-lastWarn>60*1000){
+          storeSet('owb_upd_warn_at',Date.now());
+          try{ toast('更新检查：暂时连不上版本地址，60 秒后自动重试（油猴菜单可诊断）'); }catch(e){}
+        }
         setTimeout(function(){ LAST_UPDATE_CHECK=0; try{ checkUpdate(false); }catch(e){} }, 60000);
       }
     }
@@ -988,6 +1015,42 @@ OWB_CHANGELOG_END */
     }
     /* 兜底：最慢的请求也不让检查悬着 */
     setTimeout(settle, 8000);
+  }
+  /* 诊断更新检查：把「本地版本从哪来 / 油猴环境 / 各路地址能否读到版本」一条条测出来，
+     换台电脑不弹更新时点这个，把复制到的内容发我即可定位是哪一路失效。 */
+  function diagnoseUpdate(){
+    var L=[];
+    var gmVer='';
+    try{ gmVer=(typeof GM_info!=='undefined'&&GM_info.script&&GM_info.script.version)||''; }catch(e){}
+    L.push('本机版本 VER='+VER+'；油猴登记版本='+(gmVer||'(读不到)')+'；硬编码回落=1.14.74');
+    L.push('油猴环境：GM_xmlhttpRequest='+(typeof GM_xmlhttpRequest)+'；GM_getValue='+(typeof GM_getValue)+'；HAS_GM='+HAS_GM);
+    L.push('安装来源 updateURL='+updateSourceUrl());
+    L.push('忽略版本 KEY_UPDATE_IGNORE='+(storeGet(KEY_UPDATE_IGNORE,'')||'(无)'));
+    L.push('上次检查时间='+(LAST_UPDATE_CHECK?new Date(LAST_UPDATE_CHECK).toLocaleString():'(从未)'));
+    var list=updateSourceCandidates();
+    L.push('候选地址 '+list.length+' 条，逐条实测：');
+    var pending=list.length, done=false;
+    function finish(){
+      if(done) return; done=true;
+      var txt=L.join('\n');
+      try{
+        var ta=document.createElement('textarea'); ta.value=txt;
+        ta.style.cssText='position:fixed;left:8px;top:8px;width:90vw;height:70vh;z-index:2147483647';
+        document.body.appendChild(ta); ta.focus(); ta.select();
+        var okc=false; try{ okc=document.execCommand('copy'); }catch(e){}
+        if(okc){ ta.remove(); toast('更新诊断结果已复制，发我即可'); }
+        else window.prompt('把下面内容复制发我：', txt);
+      }catch(e){ window.prompt('把下面内容复制发我：', txt); }
+    }
+    setTimeout(finish, 9000);
+    if(!pending){ finish(); return; }
+    list.forEach(function(u){
+      readRemoteVersion(u, function(info){
+        L.push(' · '+(isApiSource(u)?'[API]':(u.indexOf('workbuddy.host')>=0?'[托管]':'[CDN]'))+
+          ' '+u+' → 版本='+((info&&info.version)||'(连不上/无版本)'));
+        if(--pending<=0) finish();
+      });
+    });
   }
   /* 脚本刚更新完：本地版本号变了就弹「更新说明」，不走网络，装完马上能看到改了什么 */
   function checkInstalledUpdate(){
@@ -7360,6 +7423,7 @@ OWB_CHANGELOG_END */
       window.__OWB_MENU_REG=1;
       GM_registerMenuCommand('打开/关闭 运维日报工作台', function(){ togglePage(); });
       GM_registerMenuCommand('检查脚本更新', function(){ checkUpdate(true); });
+      GM_registerMenuCommand('诊断更新检查（复制结果发我）', function(){ diagnoseUpdate(); });
       GM_registerMenuCommand('设置更新检查地址', function(){
         var cur=updateSourceUrl();
         var v=window.prompt('脚本更新检查地址（.user.js 的网址）；留空则自动用安装来源：', cur||'');
