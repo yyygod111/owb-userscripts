@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.86
+// @version      1.14.87
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,13 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.87": {
+    "date": "2026-12-15",
+    "summary": "修复老记录归不到 12-14：没存页签日期的记录改为扫 30 天运行详情取最早开始时间。",
+    "items": [
+      {"tag":"修复","title":"老记录也能改回 12-14","desc":"旧记录没存所在页签、runDay 又已被写错（12-15），按它去查运行详情查不到；现在没页签日期就扫最近 30 天，单日查不到也自动退回 30 天，按最早一次开始时间（12-14 19:4x）改回归档日。"}
+    ]
+  },
   "1.14.86": {
     "date": "2026-12-15",
     "summary": "归档日只看「第一次（最早）运行的开始时间」，不看结束时间、不看运行是否结束。",
@@ -559,8 +566,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.86';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.86'; }
+      return v?String(v):'1.14.87';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.87'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -1901,11 +1908,19 @@ OWB_CHANGELOG_END */
           return new Promise(function(res){
             function withJid(jid){
               if(!jid){ res(); return; }         /* 找不到 jobUuid：不打标记，下次再试 */
-              /* 查该任务所在页签的运行详情（每次运行一条），取最早一次开始时间所在日期；
-                 没记页签的老记录才扫最近 30 天兜底。 */
-              var d0=String(r.tabDay||r.runDay||'').slice(0,10);
-              var days=d0?[d0]:backDays(30).reverse();
-              queryFirstRunDay(jid, days, function(day){
+              /* 优先按记录所在页签查运行详情（每次运行一条），取最早一次开始时间所在日期；
+                 · 老记录没存 tabDay（只有可能错的 runDay）→ 直接扫最近 30 天；
+                 · 按页签查不到 → 也退回扫 30 天（避免页签猜错就永远改不回来）。 */
+              var tb=String(r.tabDay||'').slice(0,10);
+              var wide=backDays(30).reverse();
+              function tryQuery(dl, onEmpty){
+                queryFirstRunDay(jid, dl, function(day){
+                  if(day || !onEmpty){ onEmpty && onEmpty(day); return; }
+                  /* 单页签不到 → 用 30 天范围再试一次 */
+                  queryFirstRunDay(jid, wide, function(day2){ onEmpty(day2); });
+                });
+              }
+              var handle=function(day){
                 if(day){
                   var od=String(r.runDay||'').slice(0,10);
                   if(od!==day){ r.runDay=day; changed=true; }
@@ -1914,7 +1929,9 @@ OWB_CHANGELOG_END */
                 /* 查不到（网络抖动/接口临时失败）时不打标记，下次巡检再试，
                    否则这条记录会永远停在错误的归档日。 */
                 res();
-              });
+              };
+              if(tb) tryQuery([tb], handle);
+              else queryFirstRunDay(jid, wide, handle);
             }
             if(r.jobUuid) withJid(r.jobUuid);
             else findJobUuidByName(r.taskName, days).then(withJid, function(){ res(); });
