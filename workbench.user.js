@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.81
+// @version      1.14.82
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.82": {
+    "date": "2026-12-15",
+    "summary": "修复归档日被历史成功行污染：历史回看不再改归档日、不误结案今天失败、不反复登记。",
+    "items": [
+      {"tag":"修复","title":"归档日不再被历史行改错","desc":"历史回看行的运行时间不再参与归档日计算——之前 12-08 的历史成功行会把今天 12-15 的失败归档日改成 12-08。"},
+      {"tag":"修复","title":"今天失败不再被历史成功结案","desc":"12-08 那次成功不再把今天 12-15 的失败标记为已处理，也不再每轮巡检反复登记+结案。"}
+    ]
+  },
   "1.14.81": {
     "date": "2026-12-15",
     "summary": "归档改回按主表运行时间 lastStartTime；加运行日期原始字段诊断，定位业务日期/运行日期混淆。",
@@ -516,8 +524,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.81';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.81'; }
+      return v?String(v):'1.14.82';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.82'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -1751,11 +1759,11 @@ OWB_CHANGELOG_END */
   }
 
   /* 主动按 jobUuid 回溯「这个任务第一次真正运行的时间」：
-     ★ 用【主表】/job/record/new 的 lastStartTime —— 这才是真正的「运行日期」。
-     主表按业务日期(dateTime 页签)查询，但每行记录的 lastStartTime/lastEndTime 是那次实际运行的时间。
-     ★ 绝不能用查询日的日期(dateTime / histDay)当归档日——那是业务日期，不是运行日期。
-        明细接口 /job/record/detail/new 的 startTime 落的是业务日期(如 12-08)，更不能用。
-     扫完所有业务日期页签，取所有行里最早一次有结束时间的 lastStartTime 日期。 */
+     ★ 查【运行详情明细接口】/job/record/detail/new —— 它把每一次运行单独列成一条，
+       startTime/endTime 是那次真实运行时间（12-14 09:0x 那条只在这里有）。
+       主表 lastStartTime 是最近一次运行(12-15)，拿不到第一次。
+     ★ 严格用 startTime，不用 bizStartTime（业务日期 12-08）。
+     扫完所有日期取最早的 startTime。字段若不对，用 dumpRunDates 诊断确认。 */
   var FIRST_DAY_CACHE={}, FIRST_DAY_TTL=30*60*1000;
   var LAST_FIRST_BACKFILL=0, FIRST_BACKFILL_TTL=10*60*1000;
   var FIRST_DAY_SYNCED={};                       /* 内存标记：本次会话拉过就跳过，不写进记录 */
@@ -1805,23 +1813,24 @@ OWB_CHANGELOG_END */
     var tok=jobCtx().tok;
     if(!tok){ if(cb) cb(''); return; }
     var org=(location.origin && location.origin!=='null')?location.origin:'https://dep.ai-indeed.com';
-    var H={'Content-Type':'application/json','auth_token':'Bearer '+tok,'menuCode':jobCtx().code||''};
+    var H={'Content-Type':'application/json','auth_token':'Bearer '+tok};
     var found='', chain=Promise.resolve();
-    /* 主表按业务日期页签查询；每行的 lastStartTime 才是实际运行时间。
-       扫完所有页签取最早的 lastStartTime 日期，不用查询日的日期。 */
+    /* ★归档日必须查【运行详情明细接口】：它把每一次运行单独列一条，startTime 是那次真实运行时间
+       （截图里 12-14 09:0x 那条就在明细里；主表 lastStartTime 只有最近一次=12-15，拿不到首次）。
+       ★严格用 startTime，不用 bizStartTime（业务日期 12-08，会让归档全落在业务日）。 */
     days.forEach(function(day){
       chain=chain.then(function(){
-        return pageFetch(org+'/frameWorkPortal/opt/qymall/1.0.0/job/record/new',
+        return pageFetch(org+'/frameWorkPortal/opt/qymall/1.0.0/job/record/detail/new',
           {method:'POST',credentials:'include',headers:H,
-           body:JSON.stringify({pageNo:1,pageSize:200,industryProducts:'1',dateTime:day})})
+           body:JSON.stringify({pageNo:1,pageSize:100,jobUuid:jid,dateTime:day})})
           .then(function(r){ return r.json(); })
           .then(function(j){
             var rs=((j&&j.bizData)||{}).records||[];
             for(var i=0;i<rs.length;i++){
               var row=rs[i];
-              if(String(row.jobUuid||'')!==jid) continue;
-              if(!row.lastEndTime) continue;     /* 运行中/待运行不算跑完 */
-              var s=String(row.lastStartTime||'').slice(0,10);
+              /* 只认运行时间 startTime + 结束时间 endTime，绝不碰 bizStartTime/bizEndTime */
+              if(!row.endTime) continue;         /* 运行中/待运行不算跑完 */
+              var s=String(row.startTime||'').slice(0,10);
               if(s && (!found || s<found)) found=s;
             }
           }).catch(function(){});
@@ -6627,6 +6636,10 @@ OWB_CHANGELOG_END */
     var firstRun={};
     (rows||[]).forEach(function(x){
       if(!x || !x.tk) return;
+      /* ★历史回看里的「成功行」不参与归档日：它可能是业务日期那天(12-08)的另一次成功运行，
+         算进去会把今天的失败归档到 12-08、甚至误判成已恢复。
+         但历史「失败行」要参与——12-14 那次失败正是回看拿到的，漏掉就算不到首次运行日。 */
+      if(x.histDay && !rowFailCols(x).length) return;
       var k=x.tk||x.key;
       var end=String(x.end||'').slice(0,10), s=String(x.start||'').slice(0,10);
       if(!end){                                  /* 没结束时间 = 还没跑完，不能当归档日 */
