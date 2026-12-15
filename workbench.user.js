@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.79
+// @version      1.14.80
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,13 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.80": {
+    "date": "2026-12-15",
+    "summary": "归档日只用运行时间，不再用业务日期页签（histDay）。",
+    "items": [
+      {"tag":"修复","title":"归档按运行日期","desc":"归档兜底和历史行查重都只用运行开始时间 start，绝不用 histDay（查询用的业务日期/页签日期），避免把任务放到它没有被运行的业务日期那天。"}
+    ]
+  },
   "1.14.79": {
     "date": "2026-12-15",
     "summary": "界面直接显示脚本版本号，确认是否真的装到了最新版（排障）。",
@@ -501,8 +508,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.79';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.79'; }
+      return v?String(v):'1.14.80';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.80'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -2450,7 +2457,9 @@ OWB_CHANGELOG_END */
     var pastDays=[], seenDay={};
     try{
       var baseMs=new Date(day+'T00:00:00').getTime();
-      for(var back=1;back<=3;back++){
+      /* 回看 7 天：任务的第一次运行可能比业务日期早好几天（如今天重试、首次运行在几天前），
+         只看 3 天会漏掉那些失败行，表现为「14 号报错的一条都没拉到」。 */
+      for(var back=1;back<=7;back++){
         var bd=dayOf(baseMs-back*86400000);
         if(bd && bd!==day && !seenDay[bd]){ seenDay[bd]=1; pastDays.push(bd); }
       }
@@ -2462,7 +2471,7 @@ OWB_CHANGELOG_END */
         if(!isFinite(diff) || diff<0 || diff>7) return;
         seenDay[rd]=1; pastDays.push(rd);
       });
-      pastDays=pastDays.sort().slice(-5);
+      pastDays=pastDays.sort().slice(-10);
     }catch(e){ pastDays=[]; }
     var work=mapP.then(function(pm){
       return req(1).then(function(b){
@@ -6435,8 +6444,9 @@ OWB_CHANGELOG_END */
       });
       runDay=earliest;
     }
-    runDay=runDay||String(row.start||'').slice(0,10)||
-               String(row.histDay||'').slice(0,10)||todayStr();
+    /* 归档日只认「运行时间」start，绝不用 histDay（那是查询用的业务日期/页签日期，
+       会把任务放到业务日期那天，而不是它真正运行的那天）。 */
+    runDay=runDay||String(row.start||'').slice(0,10)||todayStr();
     var col=cols.join(' + ');
     /* 查重按「同任务未结案」：今天的「待运行」行（时间空）与历史那次失败是同一任务，
        找到后把归档日纠正到第一次跑完那天，不重复建。 */
@@ -6590,7 +6600,8 @@ OWB_CHANGELOG_END */
            - 成功的行 → 判恢复，把未结案的失败记录改成「已处理」；
            - 失败的行 → 只有那天这条计划从未登记过才补登（比如「待运行但带失败次数」的漏网行），
              已经登记过的不再重复灌水。 */
-        var rd=arc||String(row.start||'').slice(0,10)||row.histDay;
+        /* 归档/查重只看运行时间 start，不用 histDay（业务日期页签） */
+        var rd=arc||String(row.start||'').slice(0,10)||'';
         if(!cols.length){ if(monResolve(row)) fixed++; }
         else{
           var old=autoAny(tk, rd, row.name);
