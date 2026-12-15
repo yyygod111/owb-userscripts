@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.84
+// @version      1.14.85
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.85": {
+    "date": "2026-12-15",
+    "summary": "修复把前一天任务放进下一天登记：登记改为同一天页签内查重，不再跨天合并，错归记录挪回原页签日。",
+    "items": [
+      {"tag":"修复","title":"跨天不再搬动记录","desc":"登记查重只在同一天页签内匹配。以前用任意天匹配，今天登记会把前一天未结案的记录直接改成今天，导致前一天任务跑到今天登记里。"},
+      {"tag":"修复","title":"错归记录挪回原天","desc":"历史页签的失败行如果找不到同日记录，但发现同任务有被错归到更晚日期的记录，就把它挪回该页签日期，不新建重复。连续两天都失败的任务各归各天。"}
+    ]
+  },
   "1.14.84": {
     "date": "2026-12-15",
     "summary": "归档日改回按取数宝门户日期页签：任务出现在哪个日期页签下就属于哪天，不再看「最近运行开始时间」。",
@@ -542,8 +550,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.84';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.84'; }
+      return v?String(v):'1.14.85';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.85'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -1912,48 +1920,16 @@ OWB_CHANGELOG_END */
     }catch(e){ if(cb) cb(); }
   }
 
-  /* 一键修正归档日：★按取数宝门户日期页签修正——扫最近 14 天的页签，
-     任务在哪个页签下出现（失败），它就属于那天。每条自动记录改成最早出现的页签日期。
-     不再看「最近运行开始时间」（会被下一天重试覆盖），也不看业务日期范围。 */
+  /* 一键修正归档日：直接触发一次全量巡检（含历史页签），由 monProcessRows 的
+     同天查重 / 错归记录挪回页签日 / 按天结案规则统一把记录归位。 */
   function forceFixArchiveDays(){
-    var c=jobCtx();
-    if(!c.tok || !c.code) return Promise.resolve(['未登录门户或缺菜单码，无法读取运行记录']);
-    var org=(location.origin && location.origin!=='null')?location.origin:'https://dep.ai-indeed.com';
-    var url=org+'/frameWorkPortal/opt/qymall/1.0.0/job/record/new';
-    var H={'Content-Type':'application/json','auth_token':'Bearer '+c.tok,'menuCode':c.code};
-    var days=backDays(14).sort();            /* 从早到晚，首次出现的页签优先 */
-    var result=[], done={};
-    var recs=(state.records||[]).filter(function(r){ return r && r.auto && inScope(r); });
-    var chain=Promise.resolve();
-    days.forEach(function(day){
-      chain=chain.then(function(){
-        return pageFetch(url,{method:'POST',credentials:'include',headers:H,
-          body:JSON.stringify({pageNo:1,pageSize:200,industryProducts:c.ip,dateTime:day})})
-          .then(function(r){ return r.json(); })
-          .then(function(j){
-            var rs=((j&&j.bizData)||{}).records||[];
-            var failKeys={}, failNames={};
-            rs.forEach(function(row){
-              if(!rowFailCols({ftxt:jobStatusText(row).ftxt, stxt:jobStatusText(row).stxt, st:judgeCols(jobStatusText(row).ftxt,jobStatusText(row).stxt).st, ec:Number(row.fileCollectionErrorCount)||0, merged:false}).length) return;
-              failKeys[String(row.jobName||'')+'|'+String(row.storeName||'')]=1;
-              failNames[String(row.jobName||'')]=1;
-            });
-            recs.forEach(function(r){
-              if(done[r.id]) return;
-              var hit=failKeys[r.taskKey] || failNames[String(r.taskName||'')];
-              if(!hit) return;
-              done[r.id]=1;
-              var before=String(r.runDay||'').slice(0,10);
-              if(before!==day) r.runDay=day;
-              result.push((r.taskName||r.taskKey||'?')+'：'+before+' → '+day+'（'+day+' 页签）');
-            });
-          }).catch(function(){});
-      });
-    });
-    return chain.then(function(){
-      try{ storeSet(KEY_R,state.records); }catch(e){}
-      try{ renderRecords(); renderWorklog(); }catch(e){}
-      return result.length?result:['未在最近 14 天页签中找到对应失败任务'];
+    return new Promise(function(res){
+      try{
+        monScan(false);
+        setTimeout(function(){
+          res(['已按取数宝日期页签重新巡检修正：同日查重、错归到更晚日期的记录挪回原页签日。若某条仍不对，请把该记录的任务名和它所在的页签日期截图发我。']);
+        }, 2000);
+      }catch(e){ res(['修正失败：'+((e&&e.message)||e)]); }
     });
   }
 
@@ -6485,7 +6461,7 @@ OWB_CHANGELOG_END */
     }
     return null;
   }
-  function autoAny(tk, day, name){
+  function autoAny(tk, day, name, sameDayOnly){
     function hit(r){
       if(!r || !r.auto || !inScope(r)) return false;
       if(r.taskKey===tk) return true;
@@ -6499,8 +6475,9 @@ OWB_CHANGELOG_END */
       if(day && rd && rd!==day) continue;
       return r;
     }
-    /* 按日期找不到时，退回同任务的任意一条（归档日可能是更早的首次运行日） */
-    if(day){
+    /* 按日期找不到时，退回同任务的任意一条 —— 只在非严格模式（兼容老记录无日期）；
+       ★sameDayOnly=true 时绝不许跨天兜底：否则今天登记会把前一天的任务记录改成今天 */
+    if(day && !sameDayOnly){
       for(var j=state.records.length-1;j>=0;j--){
         if(hit(state.records[j])) return state.records[j];
       }
@@ -6544,7 +6521,8 @@ OWB_CHANGELOG_END */
     var col=cols.join(' + ');
     /* 查重按「同任务未结案」：今天的「待运行」行（时间空）与历史那次失败是同一任务，
        找到后把归档日纠正到第一次跑完那天，不重复建。 */
-    var exist=autoOpen(tk, row, runDay, true);
+    /* ★只在同一天页签内查重：绝不跨天抓前一天/后一天的记录（那会把前一天任务搬进今天） */
+    var exist=autoOpen(tk, row, runDay, false);
     if(exist){
       exist.lastFailAt=Date.now();
       var changed=false;
@@ -6593,7 +6571,7 @@ OWB_CHANGELOG_END */
     }
     /* 防轰炸：同一任务 30 分钟内刚结过案又失败 → 复用原记录标为「复发」，不新增。
        限定同一天，避免拿前几天结案的记录把今天的新失败吞掉。 */
-    var prev=autoAny(tk, runDay, row.name);
+    var prev=autoAny(tk, runDay, row.name, true);
     if(prev && prev.resolvedAt && (Date.now()-prev.resolvedAt)<30*60*1000){
       prev.status='处理中'; prev.note=''; prev.resolvedAt=0;
       if(prev.risk0) prev.risk=prev.risk0;
@@ -6674,20 +6652,21 @@ OWB_CHANGELOG_END */
     /* ★归档日 = 取数宝门户日期页签里该任务所属的那一天，即查询参数 dateTime（row.tabDay）。
        判断「任务属于哪天」的唯一依据：它出现在哪个日期页签下。
        行里的「最近运行开始时间」会被重试覆盖（12-14 的任务今天重试显示 12-15），绝不能用来归档。
-       同一任务若出现在多个页签，取它最早出现的那个页签（第一次运行日期）。 */
-    var firstTab={};
+       ★每个页签各归各天：不跨页签合并、也不跨天改日期（避免把前一天任务搬进今天）。 */
+    /* 今日页签里正在失败的任务（连续两天都失败 → 不能把今天的记录挪回昨天） */
+    var todayFail={}, todayDay=todayStr();
     (rows||[]).forEach(function(row){
-      if(!row || !row.tk) return;
-      if(!rowFailCols(row).length) return;
+      if(!row || !row.tk || !rowFailCols(row).length) return;
       var d=String(row.tabDay||row.histDay||'').slice(0,10);
-      if(!d) return;
-      var k=row.tk||row.key;
-      if(!firstTab[k] || d<firstTab[k]) firstTab[k]=d;
+      if(d && d===todayDay){
+        todayFail[row.tk||row.key]=1;
+        if(row.name) todayFail['n:'+String(row.name).trim()]=1;
+      }
     });
     (rows||[]).forEach(function(row){
       if(!row || !row.tk) return;
       var tk=row.tk||row.key;
-      var arc=firstTab[tk]||String(row.tabDay||row.histDay||'').slice(0,10)||todayStr();
+      var arc=String(row.tabDay||row.histDay||'').slice(0,10)||todayStr();
       var cols=rowFailCols(row);
       if(row.histDay){
         /* 历史页签的行：
@@ -6696,7 +6675,7 @@ OWB_CHANGELOG_END */
         var rd=arc;
         if(!cols.length){ if(monResolve(row, String(row.tabDay||row.histDay||'').slice(0,10)||rd)) fixed++; }
         else{
-          var old=autoAny(tk, rd, row.name);
+          var old=autoAny(tk, rd, row.name, true);
           if(old){
             var od=String(old.runDay||'').slice(0,10);
             if(rd && od!==rd){
@@ -6704,7 +6683,22 @@ OWB_CHANGELOG_END */
               try{ storeSet(KEY_R,state.records); }catch(e){}
             }
           }
-          else if(monRegister(row, d, arc)) added++;
+          else{
+            /* 同日没有记录，但发现同任务有一条被错归到「更晚日期」的记录
+               （以前跨天合并把前一天的记录搬到了今天）→ 把它挪回这个页签日期，不新建重复。 */
+            var moved=null;
+            var busyToday=todayFail[tk]||todayFail['n:'+String(row.name||'').trim()]||false;
+            if(!busyToday){
+              (state.records||[]).forEach(function(x){
+                if(moved || !x || !x.auto || !inScope(x)) return;
+                if(x.taskKey!==tk && String(x.taskName||'').trim()!==String(row.name||'').trim()) return;
+                var xd=String(x.runDay||'').slice(0,10);
+                if(xd && xd>rd) moved=x;
+              });
+            }
+            if(moved){ moved.runDay=rd; try{ storeSet(KEY_R,state.records); }catch(e){} }
+            else if(monRegister(row, d, arc)) added++;
+          }
         }
         return;
       }
