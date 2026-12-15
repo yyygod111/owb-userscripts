@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.71
+// @version      1.14.72
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.72": {
+    "date": "2026-12-15",
+    "summary": "修复归档日被今天新建运行顶掉：只认真正跑完（有结束时间）的行，历史行也会纠正已有记录的归档日。",
+    "items": [
+      {"tag":"修复","title":"运行中不算第一次跑完","desc":"今天新建的运行（运行中、结束时间 --、带失败角标）不再参与归档日计算，失败记录仍会登记，但归档到第一次真正跑完那天。"},
+      {"tag":"修复","title":"历史回看也纠正归档日","desc":"回看行命中同任务已有记录时，把归档日纠正到首次跑完日，不再让错归到今天的记录一直留在今天。"}
+    ]
+  },
   "1.14.71": {
     "date": "2026-12-15",
     "summary": "修复复制出来是空白图：导出时剥掉离屏定位；只保留复制到剪贴板，不再下载 PNG 文件。",
@@ -435,8 +443,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.71';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.71'; }
+      return v?String(v):'1.14.72';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.72'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -6287,13 +6295,20 @@ OWB_CHANGELOG_END */
   /* 处理一批行：登记新失败 + 结案已恢复 */
   function monProcessRows(rows, d){
     var added=0, fixed=0;
-    /* 归档日 = 这条任务「第一次真正跑完」的日期：整批里凡是有运行时间（start）的行都算，
-       成功或失败都算，取最早那天。处理后被重置成「待运行」（start 为空）不参与，
-       这样归档不会被今天的空值顶掉。 */
+    /* 归档日 = 这条任务「第一次真正跑完」的日期：
+       - 必须有「结束时间」（end）——运行中（结束时间 --）/待运行都还没跑完，不算；
+         否则今天新建一次运行（运行中 + 失败角标）就把归档日顶到今天。
+       - 成功或失败都算，取最早那天；处理后被重置成「待运行」（时间清空）不参与。 */
     var firstRun={};
     (rows||[]).forEach(function(x){
       if(!x || !x.tk) return;
-      var k=x.tk||x.key, s=String(x.start||'').slice(0,10);
+      var k=x.tk||x.key;
+      var end=String(x.end||'').slice(0,10), s=String(x.start||'').slice(0,10);
+      if(!end){                                  /* 没结束时间 = 还没跑完，不能当归档日 */
+        /* 没有 end 字段的老数据：仅在明确是成功/失败终态时才用 start 兜底 */
+        var st=String(x.st||'');
+        if(st!=='success' && st!=='failed') return;
+      }
       if(!s) return;
       if(!firstRun[k] || s<firstRun[k]) firstRun[k]=s;
     });
@@ -6308,7 +6323,19 @@ OWB_CHANGELOG_END */
              已经登记过的不再重复灌水。 */
         var rd=arc||String(row.start||'').slice(0,10)||row.histDay;
         if(!cols.length){ if(monResolve(row)) fixed++; }
-        else if(!autoAny(tk, rd) && monRegister(row, d, arc)) added++;
+        else{
+          var old=autoAny(tk, rd);
+          if(old){
+            /* 同任务已有记录（哪怕被错归到今天）：把归档日纠正到「第一次跑完」那天，
+               别再建一条，也别让今天新建的运行把老记录顶到今天。 */
+            var od=String(old.runDay||'').slice(0,10);
+            if(rd && (!od || od>rd)){
+              old.runDay=rd;
+              try{ storeSet(KEY_R,state.records); }catch(e){}
+            }
+          }
+          else if(monRegister(row, d, arc)) added++;
+        }
         return;
       }
       if(cols.length) { if(monRegister(row, d, arc)) added++; }
