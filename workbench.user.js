@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.65
+// @version      1.14.66
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.66": {
+    "date": "2026-12-15",
+    "summary": "日报新增「一键拉取问题」：把当天登记记录里的问题/待办灌进日报，不再手动一条条加。",
+    "items": [
+      {"tag":"新增","title":"一键拉取问题","desc":"日报的「运维处理记录」旁边加了「一键拉取问题」按钮，点一下就把当天登记记录里的问题填进日报，已手工填过的会保留、不重复。"},
+      {"tag":"修复","title":"统计与明细一致","desc":"拉取时同步已解决/未解决条数，不再出现「未解决 3 条」却显示「暂无处理记录」。"}
+    ]
+  },
   "1.14.65": {
     "date": "2026-12-15",
     "summary": "归档日期改成「这条任务第一次真正跑完的那天」：成功失败都算，处理后变待运行也不改。",
@@ -387,8 +395,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.65';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.65'; }
+      return v?String(v):'1.14.66';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.66'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -4417,7 +4425,7 @@ OWB_CHANGELOG_END */
                 <div id="r-todos"></div><button class="owb-add" id="owb-add-todo">+ 添加待办项</button>
               </div>
               <div class="owb-sec">
-                <div class="owb-sech"><h4>运维处理记录</h4><button class="owb-mini" id="owb-add-issue">+ 添加记录</button></div>
+                <div class="owb-sech"><h4>运维处理记录</h4><span style="display:flex;gap:6px"><button class="owb-mini pri" id="owb-pull-issues" title="从今日登记记录把问题一键拉进日报">一键拉取问题</button><button class="owb-mini" id="owb-add-issue">+ 添加记录</button></span></div>
                 <div id="r-issues"></div>
               </div>
               <div class="owb-sec"><h4>情绪价值寄语</h4><label class="owb-fld"><textarea id="r-emotional" rows="2"></textarea></label></div>
@@ -6514,6 +6522,28 @@ OWB_CHANGELOG_END */
   }
   function shortName(s){ s=String(s||''); return s.length>34?s.slice(0,34)+'…':s; }
 
+  /* 从一批登记记录生成「客户待办 + 运维处理记录」。
+     一键拉取按钮与「一键生成日报」共用，保证两处文案完全一致。 */
+  function buildIssuesAndTodos(rs){
+    var todos=[], issues=[];
+    (rs||[]).forEach(function(r){
+      var st=r.status||'处理中';
+      if(st==='待客户反馈') todos.push({shop:r.customer||'',content:(r.risk||r.content||'')});
+      else{
+        var reason=[]; var rl=riskLine(r); if(rl) reason.push(rl);
+        /* 自动记录的内容是「计划+失败列」，名字里已经带了，不再重复塞进详情 */
+        if(!r.auto && r.content && r.content!==r.risk) reason.push(r.content);
+        var nm=r.auto?((r.taskName||'')+(r.taskShop?(' · '+r.taskShop):''))
+             :(r.kind==='ticket'?String(r.content||'').replace(/^\[工单\]\s*/,''):(r.content||r.customer||''));
+        issues.push({category:guessCat(r),name:shortName(nm||r.customer||''),reason:reason.join('；'),
+                     tagStatus:toTag(st), kind:kindOf(r), taskType:(kindOf(r)==='运维'?taskTypeOf(r):'')});
+      }
+    });
+    /* 未解决的排前面，「已处理/已完成」按已解决计入、排后面 */
+    issues.sort(function(a,b){ return (a.tagStatus==='resolved'?1:0)-(b.tagStatus==='resolved'?1:0); });
+    return {todos:todos, issues:issues};
+  }
+
   function generate(){
     /* 30 秒内已抓过就直接复用，避免重复翻页 */
     if(state.lastScrape && state.lastScrape.ok && (Date.now()-(state.lastScrapeAt||0))<30000){
@@ -6543,22 +6573,7 @@ OWB_CHANGELOG_END */
     if(!d.ok && !rs.length){ toast('没抓到页面统计，也没登记工作'); switchTab('reg'); return; }
     var failed=(d.ok && d.failed!=null) ? d.failed : Math.max(0,total-success-running-pending);
     var customers=[]; rs.forEach(function(r){ if(r.customer&&customers.indexOf(r.customer)<0) customers.push(r.customer); });
-    var todos=[],issues=[];
-    rs.forEach(function(r){
-      var st=r.status||'处理中';
-      if(st==='待客户反馈') todos.push({shop:r.customer||'',content:(r.risk||r.content||'')});
-      else{
-        var reason=[]; var rl=riskLine(r); if(rl) reason.push(rl);
-        /* 自动记录的内容是「计划+失败列」，名字里已经带了，不再重复塞进详情 */
-        if(!r.auto && r.content && r.content!==r.risk) reason.push(r.content);
-        var nm=r.auto?((r.taskName||'')+(r.taskShop?(' · '+r.taskShop):''))
-             :(r.kind==='ticket'?String(r.content||'').replace(/^\[工单\]\s*/,''):(r.content||r.customer||''));
-        issues.push({category:guessCat(r),name:shortName(nm||r.customer||''),reason:reason.join('；'),
-                     tagStatus:toTag(st), kind:kindOf(r), taskType:(kindOf(r)==='运维'?taskTypeOf(r):'')});
-      }
-    });
-    /* 未解决的排前面，「已处理/已完成」按已解决计入、排后面 */
-    issues.sort(function(a,b){ return (a.tagStatus==='resolved'?1:0)-(b.tagStatus==='resolved'?1:0); });
+    var bi=buildIssuesAndTodos(rs), todos=bi.todos, issues=bi.issues;
     var rst=recStats(rs);
     var rp=defReport();
     // 客户名称：优先用当前门户，其次用页面识别的租户/登记里的客户
@@ -6986,6 +7001,31 @@ OWB_CHANGELOG_END */
     S('r-hasTodo').onchange=function(){ readReportForm(); renderPreview(); };
     S('owb-add-todo').onclick=function(){ state.report.todos.push({shop:'',content:''}); renderTodos(); renderPreview(); storeSet(KEY_RP,state.report); };
     S('owb-add-issue').onclick=function(){ state.report.issues.push({category:'连接器异常',name:'',reason:'',tagStatus:'ops_processing'}); renderIssues(); renderPreview(); storeSet(KEY_RP,state.report); };
+    /* 一键拉取问题：把当天登记记录里的问题灌进日报，保留手工已填的条目（按名称+详情去重） */
+    S('owb-pull-issues').onclick=function(){
+      var rs=dayScoped();
+      if(!rs.length){ toast('今天还没有登记记录，先去「今日登记」拉一下'); switchTab('reg'); return; }
+      var bi=buildIssuesAndTodos(rs), added=0;
+      var cur=state.report.issues||(state.report.issues=[]);
+      var key=function(x){ return String(x.name||'').slice(0,40)+'|'+String(x.reason||'').slice(0,60); };
+      var seen={}; cur.forEach(function(x){ seen[key(x)]=1; });
+      bi.issues.forEach(function(x){ var k=key(x); if(!seen[k]){ cur.push(x); seen[k]=1; added++; } });
+      /* 待办也一起拉（只补不覆盖） */
+      var tseen={}; (state.report.todos||[]).forEach(function(t){ tseen[String(t.shop)+'|'+String(t.content)]=1; });
+      (bi.todos||[]).forEach(function(t){
+        var k=String(t.shop||'')+'|'+String(t.content||'');
+        if(!tseen[k]){ (state.report.todos||(state.report.todos=[])).push(t); tseen[k]=1; added++; }
+      });
+      if(bi.todos.length) state.report.hasTodo=true;
+      /* 计数与登记统计保持一致，避免「未解决 3 条」却「暂无处理记录」 */
+      var rst=recStats(rs);
+      state.report.issueTotal=rst.total; state.report.resolvedCnt=rst.done;
+      state.report.openCnt=rst.open; state.report.openBreak=openBreakTxt(rst);
+      state.report.startDate=viewDay()||todayStr(); state.report.endDate=viewDay()||todayStr();
+      try{ storeSet(KEY_RP,state.report); }catch(e){}
+      fillReportForm(); renderIssues(); renderTodos(); renderPreview();
+      toast(added?('已拉取 '+added+' 条问题到日报'):'当天问题都已在日报里，没有新增');
+    };
     S('r-todos').onclick=function(e){
       var b=e.target.closest('button[data-act]'); if(!b) return;
       state.report.todos.splice(parseInt(b.dataset.i),1); renderTodos(); renderPreview(); storeSet(KEY_RP,state.report);
