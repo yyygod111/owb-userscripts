@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.64
+// @version      1.14.65
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,15 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.65": {
+    "date": "2026-12-15",
+    "summary": "归档日期改成「这条任务第一次真正跑完的那天」：成功失败都算，处理后变待运行也不改。",
+    "items": [
+      {"tag":"修复","title":"归档按首次运行日","desc":"以前处理后变「待运行」（时间清空），记录会被归到当天；现在归档到这条任务第一次有开始/结束时间的那天，成功或失败都一样。"},
+      {"tag":"修复","title":"同任务跨天合并","desc":"同一任务多天失败合并成一条，归档日取最早那次；发现更早的运行日会纠正过来，不重复登记。"},
+      {"tag":"优化","title":"待运行空值不改归档","desc":"已归档的记录不会因为后来被重置成「待运行」而跳到今天。"}
+    ]
+  },
   "1.14.64": {
     "date": "2026-12-15",
     "summary": "补回电脑关机期间漏拉的失败：固定回看最近 3 天，不再只盯着今天；「待运行但带失败次数」也算失败。",
@@ -378,8 +387,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.64';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.64'; }
+      return v?String(v):'1.14.65';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.65'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -6027,18 +6036,21 @@ OWB_CHANGELOG_END */
      同时失败（如沐妍假发旗舰店的刘海片/帽子假发/直发片），一兜底就被并成一条，
      于是当天 9 条失败只登记 7 条。计划名+店铺+日期三者都对上才算同一条。 */
   function rowDay(row){ return String((row&&row.start)||'').slice(0,10)||todayStr(); }
-  function autoOpen(tk, row){
-    var day=rowDay(row);
+  /* dayOverride：指定按哪天查重；anyDay=true 时不看日期，只找同任务未结案记录。
+     归档日规则改成「第一次跑完那天」后，同一任务跨天的失败要合并、并纠正归档日，
+     所以登记查重用 anyDay，找出同任务那条再决定要不要把 runDay 调早。 */
+  function autoOpen(tk, row, dayOverride, anyDay){
+    var day=String(dayOverride||'').slice(0,10)||rowDay(row);
     for(var i=state.records.length-1;i>=0;i--){
       var r=state.records[i];
       if(!r || !r.auto || r.taskKey!==tk) continue;
       if(!inScope(r)) continue;
       if(stResolved(r.status)) continue;
       var rd=String(r.runDay||'').slice(0,10);
-      if(rd && rd!==day) continue;          /* 不同运行日的失败各记各的，不跨天合并 */
+      if(!anyDay && rd && rd!==day) continue;
       return r;
     }
-    /* 只兼容「第N行」这种占位任务名的老记录：taskKey 仍须精确相等，且日期对得上。
+    /* 只兼容「第N行」这种占位任务名的老记录：taskKey 仍须精确相等。
        不再用店铺名猜测——那是漏登记的根源。 */
     if(row){
       for(var j=state.records.length-1;j>=0;j--){
@@ -6046,7 +6058,7 @@ OWB_CHANGELOG_END */
         if(!x || !x.auto || !inScope(x) || stResolved(x.status)) continue;
         if(x.taskKey!==tk || !/^第\d+行$/.test(String(x.taskName||''))) continue;
         var xd=String(x.runDay||'').slice(0,10);
-        if(xd && xd!==day) continue;
+        if(!anyDay && xd && xd!==day) continue;
         return x;
       }
     }
@@ -6059,6 +6071,13 @@ OWB_CHANGELOG_END */
         var rd=String(r.runDay||'').slice(0,10);
         if(day && rd && rd!==day) continue;
         return r;
+      }
+    }
+    /* 按日期找不到时，退回同任务的任意一条（归档日可能是更早的首次运行日） */
+    if(day){
+      for(var j=state.records.length-1;j>=0;j--){
+        var x=state.records[j];
+        if(x && x.auto && inScope(x) && x.taskKey===tk) return x;
       }
     }
     return null;
@@ -6076,20 +6095,28 @@ OWB_CHANGELOG_END */
     return cols;
   }
 
-  /* 新失败 → 登记一条问题；已登记过则刷新时间与失败列 */
-  function monRegister(row, d){
+  /* 新失败 → 登记一条问题；已登记过则刷新时间与失败列。
+     archiveDay = 这条任务「第一次真正跑完」的日期（成功/失败都算），优先用它归档。 */
+  function monRegister(row, d, archiveDay){
     var tk=row.tk||row.key;
     var cols=rowFailCols(row);
     if(!cols.length) return false;
+    var runDay=String(archiveDay||'').slice(0,10)||
+               String(row.start||'').slice(0,10)||
+               String(row.histDay||'').slice(0,10)||todayStr();
     var col=cols.join(' + ');
-    var exist=autoOpen(tk, row);
+    /* 查重按「同任务未结案」：今天的「待运行」行（时间空）与历史那次失败是同一任务，
+       找到后把归档日纠正到第一次跑完那天，不重复建。 */
+    var exist=autoOpen(tk, row, runDay, true);
     if(exist){
       exist.lastFailAt=Date.now();
       var changed=false;
-      /* 老记录没写运行日 → 补上今天，保证它出现在今天的列表里 */
-      var newDay=String(row.start||'').slice(0,10)||String(row.histDay||'').slice(0,10);
-      if(!String(exist.runDay||'').slice(0,10) && newDay){
-        exist.runDay=newDay; changed=true;
+      /* 归档日 = 第一次真正跑完的那天（成功/失败都算）：
+         老记录没写运行日就补上；已有运行日但比真实首次运行日晚，就纠正过来。
+         处理后被重置成「待运行」（时间为空）不会把归档日改成今天。 */
+      var oldDay=String(exist.runDay||'').slice(0,10);
+      if(runDay && (!oldDay || oldDay>runDay)){
+        exist.runDay=runDay; changed=true;
       }
       /* 老版本用「第N行」当计划名：这次抓到了真实名称就改名并把关系补上 */
       if(row.name && row.name!==exist.taskName && /^第\d+行$/.test(String(exist.taskName||''))){
@@ -6123,7 +6150,7 @@ OWB_CHANGELOG_END */
     }
     /* 防轰炸：同一任务 30 分钟内刚结过案又失败 → 复用原记录标为「复发」，不新增。
        限定同一天，避免拿前几天结案的记录把今天的新失败吞掉。 */
-    var prev=autoAny(tk, rowDay(row));
+    var prev=autoAny(tk, runDay);
     if(prev && prev.resolvedAt && (Date.now()-prev.resolvedAt)<30*60*1000){
       prev.status='处理中'; prev.note=''; prev.resolvedAt=0;
       if(prev.risk0) prev.risk=prev.risk0;
@@ -6148,7 +6175,7 @@ OWB_CHANGELOG_END */
       createdAt:now.getTime(),
       auto:true, taskKey:tk, taskName:row.name||'', taskShop:row.shop||'',
       jobUuid:row.jobUuid||'', planType:row.planType||'',
-      runDay:String(row.start||'').slice(0,10)||String(row.histDay||'').slice(0,10)||todayStr(),
+      runDay:runDay,
       failCol:col, firstFailAt:now.getTime(), lastFailAt:now.getTime()
     };
     rec.risk0=rec.risk;
@@ -6197,20 +6224,31 @@ OWB_CHANGELOG_END */
   /* 处理一批行：登记新失败 + 结案已恢复 */
   function monProcessRows(rows, d){
     var added=0, fixed=0;
+    /* 归档日 = 这条任务「第一次真正跑完」的日期：整批里凡是有运行时间（start）的行都算，
+       成功或失败都算，取最早那天。处理后被重置成「待运行」（start 为空）不参与，
+       这样归档不会被今天的空值顶掉。 */
+    var firstRun={};
+    (rows||[]).forEach(function(x){
+      if(!x || !x.tk) return;
+      var k=x.tk||x.key, s=String(x.start||'').slice(0,10);
+      if(!s) return;
+      if(!firstRun[k] || s<firstRun[k]) firstRun[k]=s;
+    });
     (rows||[]).forEach(function(row){
       if(!row || !row.tk) return;
+      var tk=row.tk||row.key, arc=firstRun[tk]||'';
       var cols=rowFailCols(row);
       if(row.histDay){
         /* 历史日补拉的行：
            - 成功的行 → 判恢复，把未结案的失败记录改成「已处理」；
            - 失败的行 → 只有那天这条计划从未登记过才补登（比如「待运行但带失败次数」的漏网行），
              已经登记过的不再重复灌水。 */
-        var rd=String(row.start||'').slice(0,10)||row.histDay;
+        var rd=arc||String(row.start||'').slice(0,10)||row.histDay;
         if(!cols.length){ if(monResolve(row)) fixed++; }
-        else if(!autoAny(row.tk||row.key, rd) && monRegister(row, d)) added++;
+        else if(!autoAny(tk, rd) && monRegister(row, d, arc)) added++;
         return;
       }
-      if(cols.length) { if(monRegister(row, d)) added++; }
+      if(cols.length) { if(monRegister(row, d, arc)) added++; }
       else { if(monResolve(row)) fixed++; }
     });
     state.monitor.lastAt=Date.now();
