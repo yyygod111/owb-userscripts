@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.78
+// @version      1.14.79
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.79": {
+    "date": "2026-12-15",
+    "summary": "界面直接显示脚本版本号，确认是否真的装到了最新版（排障）。",
+    "items": [
+      {"tag":"新增","title":"界面显示版本号","desc":"日报预览角标显示当前实际运行的脚本版本（如 v1.14.79），截图即可确认浏览器里跑的是不是最新版。"},
+      {"tag":"新增","title":"导出失败记录明细","desc":"油猴菜单加「导出失败记录明细」，列出每条的归档日/taskKey/jobUuid/创建时间，排障发我。"}
+    ]
+  },
   "1.14.78": {
     "date": "2026-12-15",
     "summary": "真正找到反复登记到今天的根因：店铺串变化导致查重失败，改按完整计划名合并。",
@@ -493,8 +501,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.78';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.78'; }
+      return v?String(v):'1.14.79';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.79'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -4722,7 +4730,7 @@ OWB_CHANGELOG_END */
               </div>
             </div>
           </aside>
-          <div class="owb-pv-wrap"><div class="owb-pv-badge">实时预览</div><div class="owb-shot-btns"><button class="owb-shot-btn" id="owb-copy-img" title="把整张日报截成图片并复制到剪贴板，直接粘贴发送">📷 复制日报图片</button></div><div class="owb-pv-scroll"><div class="report-preview" id="owb-preview"></div></div></div>
+          <div class="owb-pv-wrap"><div class="owb-pv-badge" id="owb-ver-badge">实时预览</div><div class="owb-shot-btns"><button class="owb-shot-btn" id="owb-copy-img" title="把整张日报截成图片并复制到剪贴板，直接粘贴发送">📷 复制日报图片</button></div><div class="owb-pv-scroll"><div class="report-preview" id="owb-preview"></div></div></div>
         </div>
       </div>
     </div>
@@ -7211,6 +7219,8 @@ OWB_CHANGELOG_END */
 
   /* ============ 事件绑定 ============ */
   function bind(){
+    /* 预览角标显示当前实际运行的脚本版本——一眼确认是否装到了最新版（排障用） */
+    try{ var vb=S('owb-ver-badge'); if(vb) vb.textContent='实时预览 · v'+VER; }catch(e){}
     S('owb-fab').onclick=function(){ togglePage(); };
     S('owb-x').onclick=function(){ closePage(); };
     S('owb-scrape').onclick=function(){ doScrape(false); };
