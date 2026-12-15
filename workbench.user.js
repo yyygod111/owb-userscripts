@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.88
+// @version      1.14.89
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.89": {
+    "date": "2026-12-15",
+    "summary": "修复 12-14 记录被30天兜底搬到更早日期（11-21）：老记录先按所属日期页签定日期，记录已解决的也保留在当天。",
+    "items": [
+      {"tag":"修复","title":"记录不再被搬离 12-14","desc":"上一版对没存页签的老记录扫 30 天运行详情取最早开始时间，任务更早也运行过就会被改到 11-21 等更早日期，12-14 工作登记变空。现在先查任务出现在哪个日期页签，按那个页签定日期，再用该页签运行详情确认最早开始时间。"},
+      {"tag":"修复","title":"找不到页签才30天兜底","desc":"只有任务在任何页签都找不到时才退回30天扫描，避免误改。"}
+    ]
+  },
   "1.14.88": {
     "date": "2026-12-15",
     "summary": "修回填中断 bug（无 jobUuid 时 days 未定义），并让一键修正强制清缓存立即重算。",
@@ -574,8 +582,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.88';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.88'; }
+      return v?String(v):'1.14.89';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.89'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -1897,6 +1905,40 @@ OWB_CHANGELOG_END */
       if(cb) cb(found);
     },function(){ if(cb) cb(''); });
   }
+  /* ★找这个任务出现在取数宝门户哪个日期页签（哪个页签下有它，它就属于哪天）。
+     老记录没存 tabDay 时用它定日期；扫多个页签时取最早出现的那个。 */
+  var TAB_DAY_CACHE={}, TAB_DAY_TTL=30*60*1000;
+  function queryTaskTabDay(taskKey, taskName, jobUuid, days, cb){
+    var c=jobCtx();
+    var ck=String(taskKey||taskName||'')+'|'+String(jobUuid||'')+'|'+days.join(',');
+    var cc=TAB_DAY_CACHE[ck];
+    if(cc && Date.now()-cc.at<TAB_DAY_TTL){ if(cb) cb(cc.day||''); return; }
+    if(!c.tok || !c.code || !days.length){ if(cb) cb(''); return; }
+    var org=(location.origin && location.origin!=='null')?location.origin:'https://dep.ai-indeed.com';
+    var url=org+'/frameWorkPortal/opt/qymall/1.0.0/job/record/new';
+    var H={'Content-Type':'application/json','auth_token':'Bearer '+c.tok,'menuCode':c.code};
+    var tn=String(taskName||'').trim(), jid=String(jobUuid||''), found='', chain=Promise.resolve();
+    days.forEach(function(day){
+      chain=chain.then(function(){
+        if(found) return;
+        return pageFetch(url,{method:'POST',credentials:'include',headers:H,
+          body:JSON.stringify({pageNo:1,pageSize:200,industryProducts:c.ip,dateTime:day})})
+          .then(function(r){ return r.json(); })
+          .then(function(j){
+            var rs=((j&&j.bizData)||{}).records||[];
+            for(var i=0;i<rs.length;i++){
+              var row=rs[i];
+              if(jid && String(row.jobUuid||'')===jid){ found=day; break; }
+              if(tn && String(row.jobName||'').trim()===tn){ found=day; break; }
+            }
+          }).catch(function(){});
+      });
+    });
+    chain.then(function(){
+      if(found) TAB_DAY_CACHE[ck]={at:Date.now(),day:found};
+      if(cb) cb(found);
+    },function(){ if(cb) cb(''); });
+  }
   /* 对未结案、归档日可疑的自动记录，按 jobUuid 拉第一次运行日并纠正。
      归档日已经等于本批算出的首次日时跳过，避免每分钟重复请求。 */
   function backfillFirstRunDay(cb, urgent){
@@ -1917,15 +1959,12 @@ OWB_CHANGELOG_END */
             var wide=backDays(30).reverse();
             function withJid(jid){
               if(!jid){ res(); return; }         /* 找不到 jobUuid：不打标记，下次再试 */
-              /* 优先按记录所在页签查运行详情（每次运行一条），取最早一次开始时间所在日期；
-                 · 老记录没存 tabDay（只有可能错的 runDay）→ 直接扫最近 30 天；
-                 · 按页签查不到 → 也退回扫 30 天（避免页签猜错就永远改不回来）。 */
               var tb=String(r.tabDay||'').slice(0,10);
-              function tryQuery(dl, onEmpty){
+              function tryQuery(dl){
                 queryFirstRunDay(jid, dl, function(day){
-                  if(day || !onEmpty){ onEmpty && onEmpty(day); return; }
-                  /* 单页签不到 → 用 30 天范围再试一次 */
-                  queryFirstRunDay(jid, wide, function(day2){ onEmpty(day2); });
+                  if(day){ handle(day); return; }
+                  /* 按该页签查不到 → 用 30 天范围再试一次（兜底，避免永远改不回来） */
+                  queryFirstRunDay(jid, wide, handle);
                 });
               }
               var handle=function(day){
@@ -1938,8 +1977,13 @@ OWB_CHANGELOG_END */
                    否则这条记录会永远停在错误的归档日。 */
                 res();
               };
-              if(tb) tryQuery([tb], handle);
-              else queryFirstRunDay(jid, wide, handle);
+              if(tb){ tryQuery([tb]); return; }
+              /* 老记录没存页签 → 先查这个任务出现在哪个日期页签（哪个页签有它就属于哪天），
+                 再按那个页签查运行详情取最早开始时间；找不到页签才用 30 天兜底。 */
+              queryTaskTabDay(r.taskKey||'', r.taskName||'', jid, wide, function(td){
+                if(td){ r.tabDay=td; tryQuery([td]); }
+                else queryFirstRunDay(jid, wide, handle);
+              });
             }
             if(r.jobUuid) withJid(r.jobUuid);
             else findJobUuidByName(r.taskName, wide).then(withJid, function(){ res(); });
