@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.70
+// @version      1.14.71
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.71": {
+    "date": "2026-12-15",
+    "summary": "修复复制出来是空白图：导出时剥掉离屏定位；只保留复制到剪贴板，不再下载 PNG 文件。",
+    "items": [
+      {"tag":"修复","title":"复制出来的图片不再空白","desc":"离屏测量用的 left:-100000px 定位被一起序列化进了 SVG，导致粘贴后是一张白图；现在只复制日报内容到干净容器，定位样式不进入图片。"},
+      {"tag":"调整","title":"只复制、不下载","desc":"移除「存为图片 / 存为 PNG」按钮和下载逻辑，点「📷 复制日报图片」后直接粘贴发送；成功/失败都用弹窗提示。"}
+    ]
+  },
   "1.14.70": {
     "date": "2026-12-15",
     "summary": "修复日报图片完成弹窗点不动的问题：弹窗重新可交互，Esc 也能关。",
@@ -427,8 +435,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.70';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.70'; }
+      return v?String(v):'1.14.71';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.71'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -4482,7 +4490,7 @@ OWB_CHANGELOG_END */
               </div>
             </div>
           </aside>
-          <div class="owb-pv-wrap"><div class="owb-pv-badge">实时预览</div><div class="owb-shot-btns"><button class="owb-shot-btn" id="owb-copy-img" title="把整张日报截成图片并复制到剪贴板">📷 复制日报图片</button><button class="owb-shot-btn" id="owb-save-img" title="把整张日报截成 PNG 下载">💾 存为图片</button></div><div class="owb-pv-scroll"><div class="report-preview" id="owb-preview"></div></div></div>
+          <div class="owb-pv-wrap"><div class="owb-pv-badge">实时预览</div><div class="owb-shot-btns"><button class="owb-shot-btn" id="owb-copy-img" title="把整张日报截成图片并复制到剪贴板，直接粘贴发送">📷 复制日报图片</button></div><div class="owb-pv-scroll"><div class="report-preview" id="owb-preview"></div></div></div>
         </div>
       </div>
     </div>
@@ -6757,7 +6765,15 @@ OWB_CHANGELOG_END */
     w=Math.round(w||box.offsetWidth||0)||480;
     h=Math.round(h||box.scrollHeight||box.offsetHeight||0)||600;
     var xml='';
-    try{ xml=(typeof XMLSerializer!=='undefined')?new XMLSerializer().serializeToString(box.cloneNode(true)):''; }catch(e){ xml=''; }
+    try{
+      if(typeof XMLSerializer!=='undefined'){
+        /* 关键：不能用 box.cloneNode(true)——box 带离屏定位（left:-100000px），复制进 SVG 就是一张空白图。
+           只把日报内容搬进一个干净的 div，样式由下面的 CSS 负责。 */
+        var clean=document.createElement('div'); clean.className='report-preview';
+        clean.innerHTML=box.innerHTML;
+        xml=new XMLSerializer().serializeToString(clean);
+      }
+    }catch(e){ xml=''; }
     if(!xml){
       /* 兜底：直接拼 innerHTML（尽量补成 XHTML 自闭合，避免 XML 解析失败） */
       xml='<div xmlns="http://www.w3.org/1999/xhtml" class="report-preview">'+
@@ -6778,7 +6794,7 @@ OWB_CHANGELOG_END */
     var done=false;
     function finish(err, blob){
       if(done) return; done=true;
-      if(err||!blob){ toast('导出图片失败：'+(err||'空图片')+'，可直接用 Win+Shift+S 截全'); if(cb) cb(null); return; }
+      if(err||!blob){ toast('图片生成失败：'+(err||'空图片')+'，可点「复制文本」复制日报内容'); if(cb) cb(null); return; }
       if(cb) cb(blob);
     }
     var img=new Image();
@@ -7136,38 +7152,18 @@ OWB_CHANGELOG_END */
         if(cb) cb(blob);
       }, m.w, m.h);
     }
-    function saveReportPng(blob){
-      var url=URL.createObjectURL(blob);
-      var a=document.createElement('a'); a.href=url;
-      var d=String((state.report&&state.report.date)||todayStr()).replace(/[^0-9-]/g,'')||todayStr();
-      a.download='运维日报_'+d+'.png';
-      document.body.appendChild(a); a.click(); a.remove();
-      setTimeout(function(){ try{ URL.revokeObjectURL(url); }catch(e){} }, 5000);
-      return a.download;
-    }
     S('owb-copy-img').onclick=function(){
-      if(!navigator.clipboard || !window.ClipboardItem){ toast('当前浏览器不支持复制图片，请用「💾 存为图片」'); return; }
+      if(!navigator.clipboard || !window.ClipboardItem){
+        shotDialog('暂不支持复制图片','当前浏览器不支持直接复制图片，请点「复制文本」后再粘贴发送。',[{text:'好的',primary:true}]);
+        return;
+      }
       exportReportPng(function(blob){
-        function fallbackSave(){
-          try{ saveReportPng(blob); shotDialog('图片已保存','浏览器不允许复制图片，已改为保存 PNG（整张日报完整截取），可在下载文件夹查看。',[{text:'好的',primary:true}]); }
-          catch(err){ toast('保存失败，可直接用 Win+Shift+S 截图'); }
-        }
+        function fail(msg){ shotDialog('复制失败',msg+'（不影响日报本身，可点「复制文本」后再粘贴）。',[{text:'好的',primary:true}]); }
         try{
           navigator.clipboard.write([new ClipboardItem({'image/png':blob})]).then(function(){
-            shotDialog('日报图片已复制','整张日报已完整复制到剪贴板，可直接粘贴到微信 / 飞书 / 文档。',[
-              {text:'存为 PNG',primary:true,onclick:function(){ try{ saveReportPng(blob); toast('已保存 PNG 图片'); }catch(e){ toast('保存失败，可直接粘贴图片'); } }},
-              {text:'好的'}
-            ]);
-          }, fallbackSave);
-        }catch(e){ fallbackSave(); }
-      });
-    };
-    S('owb-save-img').onclick=function(){
-      exportReportPng(function(blob){
-        try{
-          var name=saveReportPng(blob);
-          shotDialog('日报图片已保存', '整张日报已完整截取为图片：'+name+'（在浏览器下载文件夹里）。', [{text:'好的',primary:true}]);
-        }catch(e){ toast('保存失败，可直接用 Win+Shift+S 截图'); }
+            shotDialog('日报图片已复制','整张日报已复制到剪贴板，直接粘贴到群里发送即可，不用下载成 PNG 文件。',[{text:'好的',primary:true}]);
+          }, function(){ fail('浏览器没允许写入图片剪贴板，请允许本页使用剪贴板后重试'); });
+        }catch(e){ fail('复制时出错，请重试'); }
       });
     };
     /* 一键拉取问题：把当天登记记录里的问题灌进日报，保留手工已填的条目（按名称+详情去重） */
