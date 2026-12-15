@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.85
+// @version      1.14.86
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,15 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.86": {
+    "date": "2026-12-15",
+    "summary": "归档日只看「第一次（最早）运行的开始时间」，不看结束时间、不看运行是否结束。",
+    "items": [
+      {"tag":"修复","title":"不要求结束时间","desc":"以前要求有结束时间才算、会把还在运行/没结束时间的那次排除。现在只看运行开始时间（startTime），取该任务最早一次的开始时间所在日期归档。"},
+      {"tag":"优化","title":"按页签查运行详情","desc":"按记录所在日期页签查运行详情里每一次运行，取最早开始时间；记录同时保存页签日期，老记录缺页签时扫 30 天兜底。"},
+      {"tag":"修复","title":"只往更早改","desc":"今天再失败一次只并入该任务最早的记录，不会把前一天的记录改成今天。"}
+    ]
+  },
   "1.14.85": {
     "date": "2026-12-15",
     "summary": "修复把前一天任务放进下一天登记：登记改为同一天页签内查重，不再跨天合并，错归记录挪回原页签日。",
@@ -550,8 +559,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.85';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.85'; }
+      return v?String(v):'1.14.86';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.86'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -1834,7 +1843,8 @@ OWB_CHANGELOG_END */
   function queryFirstRunDay(jid, days, cb){
     jid=String(jid||'');
     if(!jid || !days.length){ if(cb) cb(''); return; }
-    var c=FIRST_DAY_CACHE[jid];
+    var ck=jid+'@'+days.join(',');
+    var c=FIRST_DAY_CACHE[ck];
     if(c && Date.now()-c.at<FIRST_DAY_TTL){ if(cb) cb(c.day||''); return; }
     var tok=jobCtx().tok;
     if(!tok){ if(cb) cb(''); return; }
@@ -1854,13 +1864,8 @@ OWB_CHANGELOG_END */
             var rs=((j&&j.bizData)||{}).records||[];
             for(var i=0;i<rs.length;i++){
               var row=rs[i];
-              /* 必须有结束时间才算跑完；结束时间也用多字段兜底 */
-              var endRaw=String(row.endTime||row.lastEndTime||'');
-              if(!endRaw) continue;              /* 运行中/待运行不算跑完 */
-              /* ★运行时间字段多候选：运行详情表头「最近运行开始时间」= startTime，
-                 有的接口版本返回 lastStartTime / runStartTime / exeOrderStartTime。
-                 只认带时分秒的「YYYY-MM-DD HH:mm」值（运行时间特征），
-                 排除纯日期/范围（业务日期 bsdateSt~bsdateEt，如 2026-12-07~2026-12-13）。 */
+              /* ★只看运行开始时间（startTime），不看结束时间：最早一次开始时间所在日期就是归档日。
+                 运行中/未结束的那次也算（只要有开始时间）。 */
               var cands=[row.startTime,row.lastStartTime,row.runStartTime,row.exeOrderStartTime];
               for(var ci=0;ci<cands.length;ci++){
                 var raw=String(cands[ci]||'');
@@ -1873,7 +1878,7 @@ OWB_CHANGELOG_END */
       });
     });
     chain.then(function(){
-      if(found) FIRST_DAY_CACHE[jid]={at:Date.now(),day:found};
+      if(found) FIRST_DAY_CACHE[ck]={at:Date.now(),day:found};
       if(cb) cb(found);
     },function(){ if(cb) cb(''); });
   }
@@ -1885,18 +1890,21 @@ OWB_CHANGELOG_END */
          否则这条记录会先显示在今天，要等 10 分钟后才纠正，看着就像「怎么抓都在今天」。 */
       if(!urgent && Date.now()-LAST_FIRST_BACKFILL<FIRST_BACKFILL_TTL){ if(cb) cb(); return; }
       var todo=(state.records||[]).filter(function(r){
-        return r && r.auto && !stResolved(r.status) && inScope(r) &&
+        return r && r.auto && inScope(r) &&
                (r.jobUuid || r.taskName) && !FIRST_DAY_SYNCED[r.id];
       }).slice(0,6);
       if(!todo.length){ if(cb) cb(); return; }
       LAST_FIRST_BACKFILL=Date.now();
-      /* 逐日扫最近 30 天的运行明细，取最早一次跑完的 startTime 日期 */
-      var days=backDays(30).reverse(), chain=Promise.resolve(), changed=false;
+      var chain=Promise.resolve(), changed=false;
       todo.forEach(function(r){
         chain=chain.then(function(){
           return new Promise(function(res){
             function withJid(jid){
               if(!jid){ res(); return; }         /* 找不到 jobUuid：不打标记，下次再试 */
+              /* 查该任务所在页签的运行详情（每次运行一条），取最早一次开始时间所在日期；
+                 没记页签的老记录才扫最近 30 天兜底。 */
+              var d0=String(r.tabDay||r.runDay||'').slice(0,10);
+              var days=d0?[d0]:backDays(30).reverse();
               queryFirstRunDay(jid, days, function(day){
                 if(day){
                   var od=String(r.runDay||'').slice(0,10);
@@ -6522,7 +6530,7 @@ OWB_CHANGELOG_END */
     /* 查重按「同任务未结案」：今天的「待运行」行（时间空）与历史那次失败是同一任务，
        找到后把归档日纠正到第一次跑完那天，不重复建。 */
     /* ★只在同一天页签内查重：绝不跨天抓前一天/后一天的记录（那会把前一天任务搬进今天） */
-    var exist=autoOpen(tk, row, runDay, false);
+    var exist=autoOpen(tk, row, runDay, true);
     if(exist){
       exist.lastFailAt=Date.now();
       var changed=false;
@@ -6530,13 +6538,9 @@ OWB_CHANGELOG_END */
          老记录没写运行日就补上；已有运行日但比真实首次运行日晚，就纠正过来。
          处理后被重置成「待运行」（时间为空）不会把归档日改成今天。 */
       var oldDay=String(exist.runDay||'').slice(0,10);
-      /* 明确拿到了「第一次真正跑完」那天 → 以它为准（双向纠正：
-         既改晚归到今天的，也改早归到业务日期/其它错误日期的）；
-         没拿到首次运行日时，只在缺日期时补，不乱改已有归档日。 */
-      if(archiveDay && runDay && oldDay!==runDay){
-        exist.runDay=runDay; changed=true;
-      }
-      else if(!oldDay && runDay){
+      /* 归档日 = 第一次（最早）运行的开始日期：只往更早改，绝不改到晚日期
+         （今天又失败一次不能把前一天的记录改成今天）；缺日期时补上。 */
+      if(runDay && (!oldDay || runDay<oldDay)){
         exist.runDay=runDay; changed=true;
       }
       /* 老版本用「第N行」当计划名：这次抓到了真实名称就改名并把关系补上 */
@@ -6571,7 +6575,7 @@ OWB_CHANGELOG_END */
     }
     /* 防轰炸：同一任务 30 分钟内刚结过案又失败 → 复用原记录标为「复发」，不新增。
        限定同一天，避免拿前几天结案的记录把今天的新失败吞掉。 */
-    var prev=autoAny(tk, runDay, row.name, true);
+    var prev=autoAny(tk, runDay, row.name);
     if(prev && prev.resolvedAt && (Date.now()-prev.resolvedAt)<30*60*1000){
       prev.status='处理中'; prev.note=''; prev.resolvedAt=0;
       if(prev.risk0) prev.risk=prev.risk0;
@@ -6596,7 +6600,7 @@ OWB_CHANGELOG_END */
       createdAt:now.getTime(),
       auto:true, taskKey:tk, taskName:row.name||'', taskShop:row.shop||'',
       jobUuid:row.jobUuid||'', planType:row.planType||'',
-      runDay:runDay,
+      runDay:runDay, tabDay:String(row.tabDay||row.histDay||'').slice(0,10)||runDay,
       failCol:col, firstFailAt:now.getTime(), lastFailAt:now.getTime()
     };
     rec.risk0=rec.risk;
@@ -6653,16 +6657,6 @@ OWB_CHANGELOG_END */
        判断「任务属于哪天」的唯一依据：它出现在哪个日期页签下。
        行里的「最近运行开始时间」会被重试覆盖（12-14 的任务今天重试显示 12-15），绝不能用来归档。
        ★每个页签各归各天：不跨页签合并、也不跨天改日期（避免把前一天任务搬进今天）。 */
-    /* 今日页签里正在失败的任务（连续两天都失败 → 不能把今天的记录挪回昨天） */
-    var todayFail={}, todayDay=todayStr();
-    (rows||[]).forEach(function(row){
-      if(!row || !row.tk || !rowFailCols(row).length) return;
-      var d=String(row.tabDay||row.histDay||'').slice(0,10);
-      if(d && d===todayDay){
-        todayFail[row.tk||row.key]=1;
-        if(row.name) todayFail['n:'+String(row.name).trim()]=1;
-      }
-    });
     (rows||[]).forEach(function(row){
       if(!row || !row.tk) return;
       var tk=row.tk||row.key;
@@ -6670,35 +6664,20 @@ OWB_CHANGELOG_END */
       var cols=rowFailCols(row);
       if(row.histDay){
         /* 历史页签的行：
-           - 成功的行 → 结案「那天」的失败记录（只认同一天，不能跨天误结案）；
-           - 失败的行 → 已有同任务记录就把归档日纠正到该页签日期，没有才补登。 */
+           - 成功的行 → 只结案「同一天」的失败记录（不跨天误结案）；
+           - 失败的行 → 同任务已有记录就把归档日往更早改（第一次运行日期），没有才补登。 */
         var rd=arc;
         if(!cols.length){ if(monResolve(row, String(row.tabDay||row.histDay||'').slice(0,10)||rd)) fixed++; }
         else{
-          var old=autoAny(tk, rd, row.name, true);
+          var old=autoAny(tk, rd, row.name);
           if(old){
             var od=String(old.runDay||'').slice(0,10);
-            if(rd && od!==rd){
+            if(rd && (!od || rd<od)){
               old.runDay=rd;
               try{ storeSet(KEY_R,state.records); }catch(e){}
             }
           }
-          else{
-            /* 同日没有记录，但发现同任务有一条被错归到「更晚日期」的记录
-               （以前跨天合并把前一天的记录搬到了今天）→ 把它挪回这个页签日期，不新建重复。 */
-            var moved=null;
-            var busyToday=todayFail[tk]||todayFail['n:'+String(row.name||'').trim()]||false;
-            if(!busyToday){
-              (state.records||[]).forEach(function(x){
-                if(moved || !x || !x.auto || !inScope(x)) return;
-                if(x.taskKey!==tk && String(x.taskName||'').trim()!==String(row.name||'').trim()) return;
-                var xd=String(x.runDay||'').slice(0,10);
-                if(xd && xd>rd) moved=x;
-              });
-            }
-            if(moved){ moved.runDay=rd; try{ storeSet(KEY_R,state.records); }catch(e){} }
-            else if(monRegister(row, d, arc)) added++;
-          }
+          else if(monRegister(row, d, arc)) added++;
         }
         return;
       }
@@ -6935,8 +6914,11 @@ OWB_CHANGELOG_END */
         for(var i=0;i<d.rowList.length;i++){ if(rowFailCols(d.rowList[i]).length){ hasFail=true; break; } }
       }
       function done(){
-        /* 归档日已由页签日期（row.tabDay）决定，不再用接口时间字段改写 */
-        try{ backfillErrDetails(finish); }catch(e){ finish(); }
+        /* ★按运行详情明细里「最早一次运行的开始时间」纠正归档日（不看结束时间）；
+           随后再补失败原因。 */
+        var urgent=Date.now()-JUST_ADDED_FIRST<30000;
+        try{ backfillFirstRunDay(function(){ try{ backfillErrDetails(finish); }catch(e){ finish(); } }, urgent); }
+        catch(e){ try{ backfillErrDetails(finish); }catch(e2){ finish(); } }
       }
       if(hasFail) enrichErrors(d.rowList, done, 8); else done();
     });
