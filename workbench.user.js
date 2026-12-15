@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.63
+// @version      1.14.64
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,15 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.64": {
+    "date": "2026-12-15",
+    "summary": "补回电脑关机期间漏拉的失败：固定回看最近 3 天，不再只盯着今天；「待运行但带失败次数」也算失败。",
+    "items": [
+      {"tag":"修复","title":"关机期间的失败也能补回来","desc":"以前只回看「已有未结案记录」的日子，可你电脑关机那天工作台一条记录都没有，就永远找不到那天的失败。现在固定回看最近 3 天，把漏掉的失败补登记到它真正发生的那天。"},
+      {"tag":"修复","title":"待运行带失败次数角标也算失败","desc":"门户上「待运行 ① / 待运行 ②」表示之前失败过还在重试，这类行以前被当成纯等待跳过，现在按失败登记。"},
+      {"tag":"修复","title":"跨天恢复能结案","desc":"昨天失败、今天恢复的任务，用今天的成功记录也能把昨天的失败记录改成「已处理」，记录仍保留。"}
+    ]
+  },
   "1.14.63": {
     "date": "2026-12-15",
     "summary": "任务恢复后记录及时结案：巡检回看未结案记录所在日期，不用等到当天才更新；已解决记录保留不删除。",
@@ -369,8 +378,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.63';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.63'; }
+      return v?String(v):'1.14.64';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.64'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -2136,20 +2145,27 @@ OWB_CHANGELOG_END */
     }
     var timer=new Promise(function(_,rej){ setTimeout(function(){ rej(new Error('运行记录接口超时')); },30000); });
     var mapP=new Promise(function(res){ loadPlanMap(function(m){ res(m||{at:0,map:{}}); }); });
-    /* 还要回看「还有未结案失败记录」的那些运行日：任务可能在第二天才恢复成功，
-       只看今天就会让昨天的失败记录永远停在「处理中」。最多回看 7 天、3 个日期，避免请求过多。 */
-    var pastDays=[];
+    /* 回看最近的运行日：
+       1) 固定回看最近 3 天——电脑关机那几天工作台一条记录都没有，光靠「有未结案记录的日期」
+          找不到那些天，失败就永久漏掉（这正是「昨天失败了但今天拉不到」的原因）；
+       2) 再加上还有未结案记录的日期（最多回溯 7 天），用于判定隔天恢复。
+       总共最多 5 个日期，避免请求过多。 */
+    var pastDays=[], seenDay={};
     try{
-      var seenDay={}, nowMs=new Date(day+'T00:00:00').getTime();
+      var baseMs=new Date(day+'T00:00:00').getTime();
+      for(var back=1;back<=3;back++){
+        var bd=dayOf(baseMs-back*86400000);
+        if(bd && bd!==day && !seenDay[bd]){ seenDay[bd]=1; pastDays.push(bd); }
+      }
       (state.records||[]).forEach(function(r){
         if(!r || !r.auto || !inScope(r) || stResolved(r.status)) return;
         var rd=String(r.runDay||'').slice(0,10);
         if(!rd || rd===day || seenDay[rd]) return;
-        var diff=(nowMs-new Date(rd+'T00:00:00').getTime())/86400000;
+        var diff=(baseMs-new Date(rd+'T00:00:00').getTime())/86400000;
         if(!isFinite(diff) || diff<0 || diff>7) return;
         seenDay[rd]=1; pastDays.push(rd);
       });
-      pastDays=pastDays.sort().slice(-3);
+      pastDays=pastDays.sort().slice(-5);
     }catch(e){ pastDays=[]; }
     var work=mapP.then(function(pm){
       return req(1).then(function(b){
@@ -2174,6 +2190,7 @@ OWB_CHANGELOG_END */
                   acc.push({ key:nm2+'|'+sp2+'|'+String(r.lastStartTime||'')+'|'+String(r.jobUuid||''),
                     tk:nm2+'|'+sp2, st:j2.st, name:nm2, shop:sp2,
                     ftxt:c2.ftxt, stxt:c2.stxt, label:c2.label, fk:j2.f, sk:j2.s, fcols:j2.failCols, err:'',
+                    ec:Number(r.fileCollectionErrorCount)||0,
                     api:true, jobUuid:r.jobUuid||'', planType:planTypeLookup(pm,r),
                     start:r.lastStartTime||'', end:r.lastEndTime||'', histDay:hd });
                 });
@@ -2196,6 +2213,7 @@ OWB_CHANGELOG_END */
         cnt++;
         rowList.push({ key:key, tk:nm+'|'+sp, st:jd.st, name:nm, shop:sp,
           ftxt:s.ftxt, stxt:s.stxt, label:s.label, fk:jd.f, sk:jd.s, fcols:jd.failCols, err:'',
+          ec:Number(r.fileCollectionErrorCount)||0,
           api:true, jobUuid:r.jobUuid||'', planType:planTypeLookup(res.pm,r),
           start:r.lastStartTime||'', end:r.lastEndTime||'' });
       });
@@ -6051,7 +6069,11 @@ OWB_CHANGELOG_END */
     if(!row) return [];
     /* 页面没列名、只有整行状态时的兜底 */
     if(row.merged) return colKind(row.ftxt)==='fail'?['任务状态']:[];
-    return judgeCols(row.ftxt, row.stxt).failCols;
+    var cols=judgeCols(row.ftxt, row.stxt).failCols;
+    /* 「待运行」但带失败次数角标（接口 fileCollectionErrorCount>0）：之前失败过、还在排队重试，
+       属于没闭环的问题，要登记。页面统计仍按「待运行」显示，不动门户那边的数字。 */
+    if(!cols.length && Number(row.ec)>0 && row.st!=='success') return ['取数执行'];
+    return cols;
   }
 
   /* 新失败 → 登记一条问题；已登记过则刷新时间与失败列 */
@@ -6065,8 +6087,9 @@ OWB_CHANGELOG_END */
       exist.lastFailAt=Date.now();
       var changed=false;
       /* 老记录没写运行日 → 补上今天，保证它出现在今天的列表里 */
-      if(!String(exist.runDay||'').slice(0,10) && row.start){
-        exist.runDay=String(row.start).slice(0,10); changed=true;
+      var newDay=String(row.start||'').slice(0,10)||String(row.histDay||'').slice(0,10);
+      if(!String(exist.runDay||'').slice(0,10) && newDay){
+        exist.runDay=newDay; changed=true;
       }
       /* 老版本用「第N行」当计划名：这次抓到了真实名称就改名并把关系补上 */
       if(row.name && row.name!==exist.taskName && /^第\d+行$/.test(String(exist.taskName||''))){
@@ -6124,7 +6147,8 @@ OWB_CHANGELOG_END */
       err:row.err||'',
       createdAt:now.getTime(),
       auto:true, taskKey:tk, taskName:row.name||'', taskShop:row.shop||'',
-      jobUuid:row.jobUuid||'', planType:row.planType||'', runDay:String(row.start||'').slice(0,10),
+      jobUuid:row.jobUuid||'', planType:row.planType||'',
+      runDay:String(row.start||'').slice(0,10)||String(row.histDay||'').slice(0,10)||todayStr(),
       failCol:col, firstFailAt:now.getTime(), lastFailAt:now.getTime()
     };
     rec.risk0=rec.risk;
@@ -6141,6 +6165,18 @@ OWB_CHANGELOG_END */
   function monResolve(row){
     var tk=row.tk||row.key;
     var r=autoOpen(tk, row);
+    /* 今天的成功行要结昨天/前天的失败：同一任务、同一店铺，找最近一条还没结案的自动记录。
+       登记时才严格按运行日区分；结案放宽，否则跨天恢复的记录永远关不掉。 */
+    if(!r){
+      var day=rowDay(row), latestMs=-1;
+      (state.records||[]).forEach(function(x){
+        if(!x || !x.auto || x.taskKey!==tk || !inScope(x) || stResolved(x.status)) return;
+        var rd=String(x.runDay||'').slice(0,10);
+        if(rd && day && rd>day) return;              /* 不结未来的记录 */
+        var ms=num(x.lastFailAt)||num(x.createdAt)||0;
+        if(ms>latestMs){ latestMs=ms; r=x; }
+      });
+    }
     if(!r) return false;
     /* 两列都成功才算恢复：只有一列成功、另一列还没出结果，保持「处理中」 */
     var done;
@@ -6165,9 +6201,13 @@ OWB_CHANGELOG_END */
       if(!row || !row.tk) return;
       var cols=rowFailCols(row);
       if(row.histDay){
-        /* 历史日补拉的行：只用来把那天还没结案的失败记录判定为「已恢复」，
-           绝不登记新失败（那些天早已处理过），避免重复灌水 */
-        if(!cols.length && monResolve(row)) fixed++;
+        /* 历史日补拉的行：
+           - 成功的行 → 判恢复，把未结案的失败记录改成「已处理」；
+           - 失败的行 → 只有那天这条计划从未登记过才补登（比如「待运行但带失败次数」的漏网行），
+             已经登记过的不再重复灌水。 */
+        var rd=String(row.start||'').slice(0,10)||row.histDay;
+        if(!cols.length){ if(monResolve(row)) fixed++; }
+        else if(!autoAny(row.tk||row.key, rd) && monRegister(row, d)) added++;
         return;
       }
       if(cols.length) { if(monRegister(row, d)) added++; }
