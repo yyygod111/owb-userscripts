@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.67
+// @version      1.14.68
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.68": {
+    "date": "2026-12-15",
+    "summary": "日报截图模式里加「存为图片 PNG」「复制图片」：点一下直接把整张日报导出成一张高清图片，不用自己截。",
+    "items": [
+      {"tag":"新增","title":"一键存为图片 PNG","desc":"「📷 截图模式」工具条里加「💾 存为图片 PNG」，把整张日报（含下方滚动部分）渲染成 2 倍分辨率 PNG 直接下载，一次拿全。"},
+      {"tag":"新增","title":"一键复制图片","desc":"「📋 复制图片」把日报图片放进剪贴板，直接粘贴到群里或文档；不支持的浏览器会提示改用存图片。"}
+    ]
+  },
   "1.14.67": {
     "date": "2026-12-15",
     "summary": "日报新增「截图模式」：全屏干净展示整张日报，一次截全，不用在面板里滚来滚去。",
@@ -403,8 +411,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.67';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.67'; }
+      return v?String(v):'1.14.68';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.68'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -6721,6 +6729,50 @@ OWB_CHANGELOG_END */
   }
 
   /* ============ 日报文本 ============ */
+  /* 把日报预览 DOM 连同脚本样式封成独立 SVG（foreignObject）——不依赖外部库就能导出图片 */
+  function reportShotSvg(box, w, h){
+    w=Math.round(w||box.offsetWidth||0)||480;
+    h=Math.round(h||box.scrollHeight||box.offsetHeight||0)||600;
+    var xml='';
+    try{ xml=(typeof XMLSerializer!=='undefined')?new XMLSerializer().serializeToString(box.cloneNode(true)):''; }catch(e){ xml=''; }
+    if(!xml){
+      /* 兜底：直接拼 innerHTML（尽量补成 XHTML 自闭合，避免 XML 解析失败） */
+      xml='<div xmlns="http://www.w3.org/1999/xhtml" class="report-preview">'+
+        String(box.innerHTML||'').replace(/<br\s*>/gi,'<br/>').replace(/<hr\s*>/gi,'<hr/>')+'</div>';
+    }
+    var css=String(CSS||'').replace(/\]\]>/g,']] >');
+    return '<svg xmlns="http://www.w3.org/2000/svg" width="'+w+'" height="'+h+'">'+
+      '<foreignObject x="0" y="0" width="'+w+'" height="'+h+'">'+
+      '<div xmlns="http://www.w3.org/1999/xhtml"><style><![CDATA['+css+
+      '\n.owb-shot-bar,.owb-shot-mask{display:none!important}'+
+      '\n.report-preview{max-width:100%;box-shadow:none;margin:0;border-radius:0}'+
+      ']]></style>'+xml+'</div></foreignObject></svg>';
+  }
+  /* 渲染成 PNG（2 倍分辨率），回调 blob；失败时 toast 并回传 null */
+  function reportShotPng(box, cb){
+    var w=Math.round(box.offsetWidth||0)||480;
+    var h=Math.round(box.scrollHeight||box.offsetHeight||0)||600;
+    var svg=reportShotSvg(box, w, h);
+    var done=false;
+    function finish(err, blob){
+      if(done) return; done=true;
+      if(err||!blob){ toast('导出图片失败：'+(err||'空图片')+'，可直接用 Win+Shift+S 截全'); if(cb) cb(null); return; }
+      if(cb) cb(blob);
+    }
+    var img=new Image();
+    img.onload=function(){
+      try{
+        var S=2, cv=document.createElement('canvas');
+        cv.width=w*S; cv.height=h*S;
+        var ctx=cv.getContext('2d');
+        ctx.fillStyle='#ffffff'; ctx.fillRect(0,0,cv.width,cv.height);
+        ctx.drawImage(img,0,0,cv.width,cv.height);
+        cv.toBlob(function(b){ finish(b?'':'空图片', b); }, 'image/png');
+      }catch(e){ finish((e&&e.message)||String(e)); }
+    };
+    img.onerror=function(){ finish('SVG 渲染失败'); };
+    img.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(svg);
+  }
   function reportText(){
     var r=state.report, fail=fcnt(), L=[];
     var rcnt=(r.resolvedCnt==null)?(r.issues||[]).filter(function(x){return x.tagStatus==='resolved';}).length:num(r.resolvedCnt);
@@ -7017,15 +7069,17 @@ OWB_CHANGELOG_END */
     S('r-hasTodo').onchange=function(){ readReportForm(); renderPreview(); };
     S('owb-add-todo').onclick=function(){ state.report.todos.push({shop:'',content:''}); renderTodos(); renderPreview(); storeSet(KEY_RP,state.report); };
     S('owb-add-issue').onclick=function(){ state.report.issues.push({category:'连接器异常',name:'',reason:'',tagStatus:'ops_processing'}); renderIssues(); renderPreview(); storeSet(KEY_RP,state.report); };
-    /* 截图模式：全屏干净展示整张日报（无侧栏/边框/滚动），方便一次截全 */
+    /* 截图模式：全屏干净展示整张日报（无侧栏/边框/滚动），支持一键存为图片 / 复制图片 / 打印 / 复制文字 */
     S('owb-shot').onclick=function(){
       var src=S('owb-preview'); if(!src){ toast('日报还没生成'); return; }
       var mask=document.createElement('div'); mask.className='owb-shot-mask';
       var bar=document.createElement('div'); bar.className='owb-shot-bar';
+      var bImg=document.createElement('button'); bImg.id='owb-shot-png'; bImg.textContent='💾 存为图片 PNG';
+      var bClip=document.createElement('button'); bClip.id='owb-shot-clip'; bClip.textContent='📋 复制图片';
       var bPrint=document.createElement('button'); bPrint.textContent='🖨 打印/存 PDF';
       var bCopy=document.createElement('button'); bCopy.textContent='📋 复制日报文字';
       var bClose=document.createElement('button'); bClose.textContent='✕ 退出';
-      bar.appendChild(bPrint); bar.appendChild(bCopy); bar.appendChild(bClose);
+      bar.appendChild(bImg); bar.appendChild(bClip); bar.appendChild(bPrint); bar.appendChild(bCopy); bar.appendChild(bClose);
       var box=document.createElement('div'); box.className='report-preview';
       box.innerHTML=src.innerHTML;                 /* 复制当前日报的完整渲染结果 */
       mask.appendChild(bar); mask.appendChild(box);
@@ -7035,6 +7089,34 @@ OWB_CHANGELOG_END */
       document.addEventListener('keydown',onKey);
       bClose.onclick=close;
       mask.onclick=function(e){ if(e.target===mask) close(); };
+      bImg.onclick=function(){
+        toast('正在生成图片…');
+        reportShotPng(box, function(blob){
+          if(!blob) return;
+          try{
+            var url=URL.createObjectURL(blob);
+            var a=document.createElement('a'); a.href=url;
+            var d=String((state.report&&state.report.date)||todayStr()).replace(/[^0-9-]/g,'')||todayStr();
+            a.download='运维日报_'+d+'.png';
+            document.body.appendChild(a); a.click(); a.remove();
+            setTimeout(function(){ try{ URL.revokeObjectURL(url); }catch(e){} }, 5000);
+            toast('已生成图片并开始下载：'+a.download);
+          }catch(e){ toast('下载失败：可用 Win+Shift+S 直接截这张'); }
+        });
+      };
+      bClip.onclick=function(){
+        if(!navigator.clipboard || !window.ClipboardItem){ toast('当前浏览器不支持复制图片，请用「存为图片 PNG」'); return; }
+        toast('正在生成图片…');
+        reportShotPng(box, function(blob){
+          if(!blob) return;
+          try{
+            navigator.clipboard.write([new ClipboardItem({'image/png':blob})]).then(
+              function(){ toast('日报图片已复制，可直接粘贴'); },
+              function(e){ toast('复制失败：'+((e&&e.message)||'')+'，请用「存为图片 PNG」'); }
+            );
+          }catch(e){ toast('复制失败，请用「存为图片 PNG」'); }
+        });
+      };
       bPrint.onclick=function(){
         var w=window.open('','_blank');
         if(!w){ toast('浏览器拦了新窗口，请允许弹出后重试'); return; }
