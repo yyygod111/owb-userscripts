@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.80
+// @version      1.14.81
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.81": {
+    "date": "2026-12-15",
+    "summary": "归档改回按主表运行时间 lastStartTime；加运行日期原始字段诊断，定位业务日期/运行日期混淆。",
+    "items": [
+      {"tag":"修复","title":"归档只用运行时间","desc":"改回主表 lastStartTime 作为运行日期，不用明细接口 startTime（它落到了业务日期 12-08）。"},
+      {"tag":"新增","title":"运行日期诊断","desc":"控制台 dumpRunDates 导出主表/明细两个接口的原始时间字段，确认哪个是运行日期。"}
+    ]
+  },
   "1.14.80": {
     "date": "2026-12-15",
     "summary": "归档日只用运行时间，不再用业务日期页签（histDay）。",
@@ -508,8 +516,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.80';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.80'; }
+      return v?String(v):'1.14.81';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.81'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -1743,13 +1751,52 @@ OWB_CHANGELOG_END */
   }
 
   /* 主动按 jobUuid 回溯「这个任务第一次真正运行的时间」：
-     必须查【运行详情明细接口】/job/record/detail/new —— 它把每一次运行单独列成一条
-     （截图里 12-14 09:0x / 12-14 17:3x / 12-15 16:0x 是三条独立记录，各有 startTime/endTime）。
-     之前错查主表 /job/record/new 的 lastStartTime（=最近一次运行，永远被今天覆盖），
-     所以改多少遍归档都落在今天。明细里逐条取最早一次有结束时间的 startTime 才是第一次运行日。 */
+     ★ 用【主表】/job/record/new 的 lastStartTime —— 这才是真正的「运行日期」。
+     主表按业务日期(dateTime 页签)查询，但每行记录的 lastStartTime/lastEndTime 是那次实际运行的时间。
+     ★ 绝不能用查询日的日期(dateTime / histDay)当归档日——那是业务日期，不是运行日期。
+        明细接口 /job/record/detail/new 的 startTime 落的是业务日期(如 12-08)，更不能用。
+     扫完所有业务日期页签，取所有行里最早一次有结束时间的 lastStartTime 日期。 */
   var FIRST_DAY_CACHE={}, FIRST_DAY_TTL=30*60*1000;
   var LAST_FIRST_BACKFILL=0, FIRST_BACKFILL_TTL=10*60*1000;
   var FIRST_DAY_SYNCED={};                       /* 内存标记：本次会话拉过就跳过，不写进记录 */
+  /* 诊断：把某个 jobUuid 在主表和明细接口里读到的原始时间字段全部导出，用来确认
+     哪个字段是「运行日期」、哪个是「业务日期」。控制台 __OWB_DEBUG.dumpRunDates('jobUuid') */
+  function dumpRunDates(jid, cb){
+    jid=String(jid||'');
+    var tok=jobCtx().tok, org=(location.origin&&location.origin!=='null')?location.origin:'https://dep.ai-indeed.com';
+    if(!tok || !jid){ if(cb) cb('缺 token 或 jobUuid'); return; }
+    var H={'Content-Type':'application/json','auth_token':'Bearer '+tok,'menuCode':jobCtx().code||''};
+    var lines=[], days=backDays(16).reverse(), chain=Promise.resolve();
+    days.forEach(function(day){
+      chain=chain.then(function(){
+        return pageFetch(org+'/frameWorkPortal/opt/qymall/1.0.0/job/record/new',
+          {method:'POST',credentials:'include',headers:H,
+           body:JSON.stringify({pageNo:1,pageSize:200,industryProducts:'1',dateTime:day})})
+          .then(function(r){return r.json();}).then(function(j){
+            var rs=((j&&j.bizData)||{}).records||[];
+            rs.forEach(function(r){
+              if(String(r.jobUuid||'')!==jid) return;
+              lines.push('[主表 '+day+'] lastStart='+(r.lastStartTime||'-')+' lastEnd='+(r.lastEndTime||'-'));
+            });
+          }).catch(function(e){ lines.push('[主表 '+day+'] 查询失败 '+(e&&e.message||'')); });
+      });
+    });
+    days.slice(-6).forEach(function(day){
+      chain=chain.then(function(){
+        return pageFetch(org+'/frameWorkPortal/opt/qymall/1.0.0/job/record/detail/new',
+          {method:'POST',credentials:'include',headers:{'Content-Type':'application/json','auth_token':'Bearer '+tok},
+           body:JSON.stringify({pageNo:1,pageSize:50,jobUuid:jid,dateTime:day})})
+          .then(function(r){return r.json();}).then(function(j){
+            var rs=((j&&j.bizData)||{}).records||[];
+            rs.forEach(function(r){
+              lines.push('[明细 '+day+'] startTime='+(r.startTime||'-')+' endTime='+(r.endTime||'-')+
+                ' bizStart='+(r.bizStartTime||'-')+' bizEnd='+(r.bizEndTime||'-')+' exeOrder='+(r.exeOrderUuid||'-'));
+            });
+          }).catch(function(e){ lines.push('[明细 '+day+'] 查询失败 '+(e&&e.message||'')); });
+      });
+    });
+    chain.then(function(){ if(cb) cb(lines.join('\n')||'(无记录)'); },function(){ if(cb) cb(lines.join('\n')||'(无记录)'); });
+  }
   function queryFirstRunDay(jid, days, cb){
     jid=String(jid||'');
     if(!jid || !days.length){ if(cb) cb(''); return; }
@@ -1758,24 +1805,23 @@ OWB_CHANGELOG_END */
     var tok=jobCtx().tok;
     if(!tok){ if(cb) cb(''); return; }
     var org=(location.origin && location.origin!=='null')?location.origin:'https://dep.ai-indeed.com';
-    var H={'Content-Type':'application/json','auth_token':'Bearer '+tok};
+    var H={'Content-Type':'application/json','auth_token':'Bearer '+tok,'menuCode':jobCtx().code||''};
     var found='', chain=Promise.resolve();
-    /* 从 30 天前扫到今天：每个查询日拿回那一天的运行明细，逐条比较 startTime。
-       不能「找到就停」——某天可能只有晚上的重试，更早的运行在另一天。 */
+    /* 主表按业务日期页签查询；每行的 lastStartTime 才是实际运行时间。
+       扫完所有页签取最早的 lastStartTime 日期，不用查询日的日期。 */
     days.forEach(function(day){
       chain=chain.then(function(){
-        return pageFetch(org+'/frameWorkPortal/opt/qymall/1.0.0/job/record/detail/new',
+        return pageFetch(org+'/frameWorkPortal/opt/qymall/1.0.0/job/record/new',
           {method:'POST',credentials:'include',headers:H,
-           body:JSON.stringify({pageNo:1,pageSize:100,jobUuid:jid,dateTime:day})})
+           body:JSON.stringify({pageNo:1,pageSize:200,industryProducts:'1',dateTime:day})})
           .then(function(r){ return r.json(); })
           .then(function(j){
             var rs=((j&&j.bizData)||{}).records||[];
             for(var i=0;i<rs.length;i++){
               var row=rs[i];
-              /* 明细接口用 startTime/endTime（主表才是 lastStartTime/lastEndTime） */
-              var end=String(row.endTime||row.lastEndTime||'').slice(0,10);
-              if(!end) continue;                 /* 运行中/待运行不算跑完 */
-              var s=String(row.startTime||row.lastStartTime||'').slice(0,10);
+              if(String(row.jobUuid||'')!==jid) continue;
+              if(!row.lastEndTime) continue;     /* 运行中/待运行不算跑完 */
+              var s=String(row.lastStartTime||'').slice(0,10);
               if(s && (!found || s<found)) found=s;
             }
           }).catch(function(){});
@@ -6819,7 +6865,8 @@ OWB_CHANGELOG_END */
       setTkBase:function(u){ state.tkBase=String(u||''); try{ storeSet(KEY_TKB,state.tkBase); }catch(e){} return tkUrl(); },
       tkDom:function(){ return tkFromDom(document); }, tkApi:tkApiUrls,
       applyTk:function(){ return applyTicketsToRecords(tkScopeItems()); },
-      fixArchive:function(){ return forceFixArchiveDays().then(function(r){ console.log(r.join('\n')); return r; }); } };
+      fixArchive:function(){ return forceFixArchiveDays().then(function(r){ console.log(r.join('\n')); return r; }); },
+      dumpRunDates:function(jid){ dumpRunDates(jid, function(txt){ console.log(txt); }); return '已输出到控制台，见 dumpRunDates 结果'; } };
   }catch(e){}
   function startMonitor(){
     if(monTimer){ clearInterval(monTimer); monTimer=null; }
