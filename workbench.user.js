@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.62
+// @version      1.14.63
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,15 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.63": {
+    "date": "2026-12-15",
+    "summary": "任务恢复后记录及时结案：巡检回看未结案记录所在日期，不用等到当天才更新；已解决记录保留不删除。",
+    "items": [
+      {"tag":"修复","title":"隔天恢复不再卡在「处理中」","desc":"以前只拉今天的运行记录，昨天失败、今天才恢复的任务永远查不到，记录一直显示处理中。现在会额外回看还有未结案失败记录的日期（最近 7 天、最多 3 天）去判定恢复。"},
+      {"tag":"修复","title":"历史回看不重复登记","desc":"回看那些天的行只用来结案，不会把已经处理过的老失败重新登记一遍。"},
+      {"tag":"优化","title":"解决完的记录继续留存","desc":"恢复后状态改为「已处理」、写明恢复时间，原报错明细保留，记录不删除，随时可查。"}
+    ]
+  },
   "1.14.62": {
     "date": "2026-12-14",
     "summary": "修漏登记：同一店铺下不同计划的失败不再被合并，今天几条失败就登记几条。",
@@ -360,8 +369,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.62';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.62'; }
+      return v?String(v):'1.14.63';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.63'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -2109,23 +2118,39 @@ OWB_CHANGELOG_END */
     var org=(location.origin && location.origin!=='null')?location.origin:'https://dep.ai-indeed.com';
     var url=org+'/frameWorkPortal/opt/qymall/1.0.0/job/record/new';
     var H={'Content-Type':'application/json','auth_token':'Bearer '+c.tok,'menuCode':c.code};
-    function req(page, lenient){
+    function req(page, lenient, useDay){
+      var dq=useDay||day;
       return pageFetch(url,{method:'POST',credentials:'include',headers:H,
-        body:JSON.stringify({pageNo:page,pageSize:200,industryProducts:c.ip,dateTime:day})})
+        body:JSON.stringify({pageNo:page,pageSize:200,industryProducts:c.ip,dateTime:dq})})
         .then(function(r){ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); })
         .then(function(j){
           if(!j || String(j.code)!=='10000' || !j.bizData){
-            throw new Error('code='+((j&&j.code)||'-')+' msg='+((j&&j.msg)||'-')+' menu='+c.code+' ip='+c.ip+' day='+day);
+            throw new Error('code='+((j&&j.code)||'-')+' msg='+((j&&j.msg)||'-')+' menu='+c.code+' ip='+c.ip+' day='+dq);
           }
           /* 第 2 页以后拿到空列表 = 已经到底，不能当成错误把整次接口读取废掉 */
           if(!(j.bizData.records||[]).length && !lenient){
-            throw new Error('接口返回 0 条 menu='+c.code+' day='+day);
+            throw new Error('接口返回 0 条 menu='+c.code+' day='+dq);
           }
           return j.bizData;
         });
     }
     var timer=new Promise(function(_,rej){ setTimeout(function(){ rej(new Error('运行记录接口超时')); },30000); });
     var mapP=new Promise(function(res){ loadPlanMap(function(m){ res(m||{at:0,map:{}}); }); });
+    /* 还要回看「还有未结案失败记录」的那些运行日：任务可能在第二天才恢复成功，
+       只看今天就会让昨天的失败记录永远停在「处理中」。最多回看 7 天、3 个日期，避免请求过多。 */
+    var pastDays=[];
+    try{
+      var seenDay={}, nowMs=new Date(day+'T00:00:00').getTime();
+      (state.records||[]).forEach(function(r){
+        if(!r || !r.auto || !inScope(r) || stResolved(r.status)) return;
+        var rd=String(r.runDay||'').slice(0,10);
+        if(!rd || rd===day || seenDay[rd]) return;
+        var diff=(nowMs-new Date(rd+'T00:00:00').getTime())/86400000;
+        if(!isFinite(diff) || diff<0 || diff>7) return;
+        seenDay[rd]=1; pastDays.push(rd);
+      });
+      pastDays=pastDays.sort().slice(-3);
+    }catch(e){ pastDays=[]; }
     var work=mapP.then(function(pm){
       return req(1).then(function(b){
         var pages=Math.min(parseInt(b.pages||1,10)||1,60), total=parseInt(b.total||0,10)||0;
@@ -2137,7 +2162,27 @@ OWB_CHANGELOG_END */
               .catch(function(){ return arr; });                    /* 单页失败保留已取到的，不拖垮整体 */
           }); })(p);
         }
-        return chain.then(function(rows){ return {rows:rows,total:total,pages:pages,pm:pm}; });
+        return chain.then(function(rows){
+          /* 补拉历史日：只用来判断那天的失败是否已恢复，不计入今日统计 */
+          var hp=Promise.resolve([]);
+          pastDays.forEach(function(hd){
+            hp=hp.then(function(acc){
+              return req(1,true,hd).then(function(hb){
+                (hb.records||[]).forEach(function(r){
+                  var c2=jobStatusText(r), j2=judgeCols(c2.ftxt,c2.stxt);
+                  var nm2=String(r.jobName||''), sp2=String(r.storeName||'');
+                  acc.push({ key:nm2+'|'+sp2+'|'+String(r.lastStartTime||'')+'|'+String(r.jobUuid||''),
+                    tk:nm2+'|'+sp2, st:j2.st, name:nm2, shop:sp2,
+                    ftxt:c2.ftxt, stxt:c2.stxt, label:c2.label, fk:j2.f, sk:j2.s, fcols:j2.failCols, err:'',
+                    api:true, jobUuid:r.jobUuid||'', planType:planTypeLookup(pm,r),
+                    start:r.lastStartTime||'', end:r.lastEndTime||'', histDay:hd });
+                });
+                return acc;
+              }).catch(function(){ return acc; });
+            });
+          });
+          return hp.then(function(histRows){ return {rows:rows,histRows:histRows,total:total,pages:pages,pm:pm}; });
+        });
       });
     });
     Promise.race([work,timer]).then(function(res){
@@ -2154,6 +2199,8 @@ OWB_CHANGELOG_END */
           api:true, jobUuid:r.jobUuid||'', planType:planTypeLookup(res.pm,r),
           start:r.lastStartTime||'', end:r.lastEndTime||'' });
       });
+      /* 历史日补拉的行：塞进同一个列表交给巡检处理，但只用于结案，不登记新失败（带 histDay 标记） */
+      (res.histRows||[]).forEach(function(row){ rowList.push(row); });
       try{ if(reclassifyFromPlanMap(res.pm)){ renderRecords(); renderWorklog(); } }catch(e){}
       var pt=res.total||cnt, incomplete=(cnt<pt);
       var out={ ok:cnt>0, total:pt, pageTotal:pt, rows:cnt, success:sc, running:rc, pending:pc,
@@ -6117,6 +6164,12 @@ OWB_CHANGELOG_END */
     (rows||[]).forEach(function(row){
       if(!row || !row.tk) return;
       var cols=rowFailCols(row);
+      if(row.histDay){
+        /* 历史日补拉的行：只用来把那天还没结案的失败记录判定为「已恢复」，
+           绝不登记新失败（那些天早已处理过），避免重复灌水 */
+        if(!cols.length && monResolve(row)) fixed++;
+        return;
+      }
       if(cols.length) { if(monRegister(row, d)) added++; }
       else { if(monResolve(row)) fixed++; }
     });
