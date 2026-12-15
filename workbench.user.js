@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.75
+// @version      1.14.76
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.76": {
+    "date": "2026-12-15",
+    "summary": "归档日终于按第一次运行时间：改查运行详情明细接口，逐次运行取最早，不再被主表的「最近运行」覆盖。",
+    "items": [
+      {"tag":"修复","title":"数据源换成运行明细","desc":"以前查主表的 lastStartTime（被今天重试覆盖成 12-15），现在查运行详情明细接口，那里 12-14 09:0x、12-14 17:3x、12-15 16:0x 是三条独立记录，取最早一条的 startTime 日期归档。"},
+      {"tag":"修复","title":"无 jobUuid 也能查","desc":"老记录没存 jobUuid 时先按计划名从运行记录里找回来，再去查明细，避免这条任务永远纠正不了。"}
+    ]
+  },
   "1.14.75": {
     "date": "2026-12-15",
     "summary": "修复14号任务总归到15号：无历史行时沿用已有归档日，新登记立刻拉首次运行时间纠正。",
@@ -469,8 +477,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.75';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.75'; }
+      return v?String(v):'1.14.76';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.76'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -1704,8 +1712,10 @@ OWB_CHANGELOG_END */
   }
 
   /* 主动按 jobUuid 回溯「这个任务第一次真正运行的时间」：
-     主表按业务日期查询，同一任务每次运行一行，取所有行里最早一次有结束时间的 lastStartTime。
-     用于修正归档日——本批回看没覆盖到第一次运行那天时，也能从接口拉回来。 */
+     必须查【运行详情明细接口】/job/record/detail/new —— 它把每一次运行单独列成一条
+     （截图里 12-14 09:0x / 12-14 17:3x / 12-15 16:0x 是三条独立记录，各有 startTime/endTime）。
+     之前错查主表 /job/record/new 的 lastStartTime（=最近一次运行，永远被今天覆盖），
+     所以改多少遍归档都落在今天。明细里逐条取最早一次有结束时间的 startTime 才是第一次运行日。 */
   var FIRST_DAY_CACHE={}, FIRST_DAY_TTL=30*60*1000;
   var LAST_FIRST_BACKFILL=0, FIRST_BACKFILL_TTL=10*60*1000;
   var FIRST_DAY_SYNCED={};                       /* 内存标记：本次会话拉过就跳过，不写进记录 */
@@ -1717,23 +1727,25 @@ OWB_CHANGELOG_END */
     var tok=jobCtx().tok;
     if(!tok){ if(cb) cb(''); return; }
     var org=(location.origin && location.origin!=='null')?location.origin:'https://dep.ai-indeed.com';
-    var H={'Content-Type':'application/json','auth_token':'Bearer '+tok,'menuCode':jobCtx().code||''};
+    var H={'Content-Type':'application/json','auth_token':'Bearer '+tok};
     var found='', chain=Promise.resolve();
+    /* 从 30 天前扫到今天：每个查询日拿回那一天的运行明细，逐条比较 startTime。
+       不能「找到就停」——某天可能只有晚上的重试，更早的运行在另一天。 */
     days.forEach(function(day){
       chain=chain.then(function(){
-        if(found) return;                    /* 从早往晚查，找到最早一次后不再请求 */
-        return pageFetch(org+'/frameWorkPortal/opt/qymall/1.0.0/job/record/new',
+        return pageFetch(org+'/frameWorkPortal/opt/qymall/1.0.0/job/record/detail/new',
           {method:'POST',credentials:'include',headers:H,
-           body:JSON.stringify({pageNo:1,pageSize:200,industryProducts:'1',dateTime:day})})
+           body:JSON.stringify({pageNo:1,pageSize:100,jobUuid:jid,dateTime:day})})
           .then(function(r){ return r.json(); })
           .then(function(j){
             var rs=((j&&j.bizData)||{}).records||[];
             for(var i=0;i<rs.length;i++){
               var row=rs[i];
-              if(String(row.jobUuid||'')!==jid) continue;
-              if(!row.lastEndTime) continue;   /* 运行中/待运行不算跑完 */
-              var d=String(row.lastStartTime||'').slice(0,10);
-              if(d && (!found || d<found)) found=d;
+              /* 明细接口用 startTime/endTime（主表才是 lastStartTime/lastEndTime） */
+              var end=String(row.endTime||row.lastEndTime||'').slice(0,10);
+              if(!end) continue;                 /* 运行中/待运行不算跑完 */
+              var s=String(row.startTime||row.lastStartTime||'').slice(0,10);
+              if(s && (!found || s<found)) found=s;
             }
           }).catch(function(){});
       });
@@ -1752,25 +1764,30 @@ OWB_CHANGELOG_END */
       if(!urgent && Date.now()-LAST_FIRST_BACKFILL<FIRST_BACKFILL_TTL){ if(cb) cb(); return; }
       var todo=(state.records||[]).filter(function(r){
         return r && r.auto && !stResolved(r.status) && inScope(r) &&
-               r.jobUuid && !FIRST_DAY_SYNCED[r.id];
+               (r.jobUuid || r.taskName) && !FIRST_DAY_SYNCED[r.id];
       }).slice(0,6);
       if(!todo.length){ if(cb) cb(); return; }
       LAST_FIRST_BACKFILL=Date.now();
-      /* 从 30 天前往今天查：从早到晚，命中最早一次就停 */
+      /* 逐日扫最近 30 天的运行明细，取最早一次跑完的 startTime 日期 */
       var days=backDays(30).reverse(), chain=Promise.resolve(), changed=false;
       todo.forEach(function(r){
         chain=chain.then(function(){
           return new Promise(function(res){
-            queryFirstRunDay(r.jobUuid, days, function(day){
-              if(day){
-                var od=String(r.runDay||'').slice(0,10);
-                if(od!==day){ r.runDay=day; changed=true; }
-                FIRST_DAY_SYNCED[r.id]=1;      /* 查到了：本次会话不再重复拉 */
-              }
-              /* 查不到（网络抖动/接口临时失败）时不打标记，下次巡检再试，
-                 否则这条记录会永远停在错误的归档日。 */
-              res();
-            });
+            function withJid(jid){
+              if(!jid){ res(); return; }         /* 找不到 jobUuid：不打标记，下次再试 */
+              queryFirstRunDay(jid, days, function(day){
+                if(day){
+                  var od=String(r.runDay||'').slice(0,10);
+                  if(od!==day){ r.runDay=day; changed=true; }
+                  FIRST_DAY_SYNCED[r.id]=1;      /* 查到了：本次会话不再重复拉 */
+                }
+                /* 查不到（网络抖动/接口临时失败）时不打标记，下次巡检再试，
+                   否则这条记录会永远停在错误的归档日。 */
+                res();
+              });
+            }
+            if(r.jobUuid) withJid(r.jobUuid);
+            else findJobUuidByName(r.taskName, days).then(withJid, function(){ res(); });
           });
         });
       });
