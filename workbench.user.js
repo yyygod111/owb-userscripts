@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.69
+// @version      1.14.70
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.70": {
+    "date": "2026-12-15",
+    "summary": "修复日报图片完成弹窗点不动的问题：弹窗重新可交互，Esc 也能关。",
+    "items": [
+      {"tag":"修复","title":"弹窗按钮可点击","desc":"弹窗挂在宿主 pointer-events:none 的 shadow 顶层，之前导致整个弹窗无法点击；现在弹窗层显式开启 pointer-events:auto，「存为 PNG」「好的」和点空白关闭都生效。"},
+      {"tag":"优化","title":"Esc 关闭弹窗","desc":"弹窗打开时按 Esc 也能关闭。"}
+    ]
+  },
   "1.14.69": {
     "date": "2026-12-15",
     "summary": "日报直接一键复制/保存整张图片，不用再进截图模式；复制完弹窗提醒。",
@@ -419,8 +427,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.69';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.69'; }
+      return v?String(v):'1.14.70';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.70'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -4124,8 +4132,9 @@ OWB_CHANGELOG_END */
   .owb-shot-btn{background:rgba(15,23,42,.72);color:#fff;border:0;border-radius:20px;font-size:11px;font-weight:600;padding:4px 12px;cursor:pointer;white-space:nowrap}
   .owb-shot-btn:hover{background:#0f9d6e}
   /* 截图/复制完成后的提醒弹窗 */
-  .owb-dlg-mask{position:fixed;inset:0;z-index:2147483000;background:rgba(15,23,42,.42);display:flex;align-items:center;justify-content:center;padding:20px}
-  .owb-dlg{background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.32);width:min(340px,92vw);padding:22px 20px 16px;text-align:center}
+  /* pointer-events:auto 必须写：宿主节点是 none，挂到 shadow root 顶层不写就点不动 */
+  .owb-dlg-mask{position:fixed;inset:0;z-index:2147483000;background:rgba(15,23,42,.42);display:flex;align-items:center;justify-content:center;padding:20px;pointer-events:auto}
+  .owb-dlg{background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.32);width:min(340px,92vw);padding:22px 20px 16px;text-align:center;pointer-events:auto}
   .owb-dlg-ic{width:46px;height:46px;margin:0 auto 10px;border-radius:50%;background:#dcfce7;color:#16a34a;font-size:22px;font-weight:700;display:flex;align-items:center;justify-content:center}
   .owb-dlg-t{font-size:15px;font-weight:700;color:#0f172a;margin-bottom:6px}
   .owb-dlg-p{font-size:12px;line-height:1.7;color:#64748b;margin-bottom:14px;word-break:break-word}
@@ -6807,14 +6816,17 @@ OWB_CHANGELOG_END */
     var t=document.createElement('div'); t.className='owb-dlg-t'; t.textContent=title;
     var p=document.createElement('div'); p.className='owb-dlg-p'; p.textContent=desc;
     var bar=document.createElement('div'); bar.className='owb-dlg-b';
+    function close(){ try{ m.remove(); }catch(e){} try{ document.removeEventListener('keydown',onEsc,true); }catch(e){} }
+    function onEsc(e){ if(e.key==='Escape') close(); }
+    document.addEventListener('keydown',onEsc,true);
     (buttons&&buttons.length?buttons:[{text:'好的',primary:true}]).forEach(function(b){
       var el=document.createElement('button'); el.className='owb-dlg-btn'+(b.primary?' pri':''); el.textContent=b.text;
-      el.onclick=function(){ try{ m.remove(); }catch(e){} if(b.onclick) b.onclick(); };
+      el.onclick=function(e){ try{ if(e&&e.stopPropagation) e.stopPropagation(); }catch(err){} close(); if(b.onclick) b.onclick(); };
       bar.appendChild(el);
     });
     d.appendChild(ic); d.appendChild(t); d.appendChild(p); d.appendChild(bar);
     m.appendChild(d); sr.appendChild(m);
-    m.onclick=function(e){ if(e.target===m){ try{ m.remove(); }catch(e){} } };
+    m.onclick=function(e){ if(e.target===m) close(); };
     return m;
   }
   function reportText(){
