@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.68
+// @version      1.14.69
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.69": {
+    "date": "2026-12-15",
+    "summary": "日报直接一键复制/保存整张图片，不用再进截图模式；复制完弹窗提醒。",
+    "items": [
+      {"tag":"调整","title":"去掉截图模式，直接截整张日报","desc":"预览区固定显示「📷 复制日报图片」「💾 存为图片」两个按钮，点一下就把整张日报（含下方滚动部分）渲染成高清图，不再需要全屏切换再手动截。"},
+      {"tag":"新增","title":"完成后弹窗提醒","desc":"复制成功后弹窗提示「日报图片已复制」，可一键存为 PNG 或直接粘贴；复制被浏览器拦住时自动改为保存 PNG 并弹窗说明。"}
+    ]
+  },
   "1.14.68": {
     "date": "2026-12-15",
     "summary": "日报截图模式里加「存为图片 PNG」「复制图片」：点一下直接把整张日报导出成一张高清图片，不用自己截。",
@@ -411,8 +419,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.68';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.68'; }
+      return v?String(v):'1.14.69';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.69'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -4112,14 +4120,20 @@ OWB_CHANGELOG_END */
   .owb-pv-wrap{flex:1;background:#eef2f7;position:relative;overflow:hidden;display:flex;flex-direction:column;min-width:0;
     border:1px solid #e8ecf2;border-radius:10px}
   .owb-pv-badge{position:absolute;top:10px;right:12px;background:rgba(15,23,42,.7);color:#fff;font-size:10px;padding:3px 10px;border-radius:20px;z-index:3;pointer-events:none}
-  .owb-shot-btn{position:absolute;top:9px;left:12px;z-index:4;background:rgba(15,23,42,.72);color:#fff;border:0;border-radius:20px;font-size:11px;font-weight:600;padding:4px 12px;cursor:pointer}
+  .owb-shot-btns{position:absolute;top:9px;left:12px;z-index:4;display:flex;gap:6px}
+  .owb-shot-btn{background:rgba(15,23,42,.72);color:#fff;border:0;border-radius:20px;font-size:11px;font-weight:600;padding:4px 12px;cursor:pointer;white-space:nowrap}
   .owb-shot-btn:hover{background:#0f9d6e}
-  /* 截图模式：盖住整个面板，只留一张干净日报，方便一次截全 */
-  .owb-shot-mask{position:fixed;inset:0;z-index:2147483000;background:#eef2f7;overflow:auto;padding:46px 18px 30px;box-sizing:border-box}
-  .owb-shot-bar{position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:2147483001;display:flex;gap:10px;background:rgba(15,23,42,.86);border-radius:24px;padding:7px 14px;box-shadow:0 4px 16px rgba(0,0,0,.22)}
-  .owb-shot-bar button{background:#fff;color:#0f172a;border:0;border-radius:18px;padding:6px 16px;font-size:12px;font-weight:600;cursor:pointer}
-  .owb-shot-bar button:hover{background:#0f9d6e;color:#fff}
-  .owb-shot-mask .report-preview{max-width:520px;margin:0 auto;box-shadow:0 10px 32px rgba(15,23,42,.16)}
+  /* 截图/复制完成后的提醒弹窗 */
+  .owb-dlg-mask{position:fixed;inset:0;z-index:2147483000;background:rgba(15,23,42,.42);display:flex;align-items:center;justify-content:center;padding:20px}
+  .owb-dlg{background:#fff;border-radius:14px;box-shadow:0 20px 60px rgba(15,23,42,.32);width:min(340px,92vw);padding:22px 20px 16px;text-align:center}
+  .owb-dlg-ic{width:46px;height:46px;margin:0 auto 10px;border-radius:50%;background:#dcfce7;color:#16a34a;font-size:22px;font-weight:700;display:flex;align-items:center;justify-content:center}
+  .owb-dlg-t{font-size:15px;font-weight:700;color:#0f172a;margin-bottom:6px}
+  .owb-dlg-p{font-size:12px;line-height:1.7;color:#64748b;margin-bottom:14px;word-break:break-word}
+  .owb-dlg-b{display:flex;gap:8px;justify-content:center}
+  .owb-dlg-btn{flex:1;border:1px solid #e2e8f0;background:#fff;color:#475569;border-radius:9px;padding:8px 10px;font-size:12px;font-weight:600;cursor:pointer}
+  .owb-dlg-btn:hover{border-color:#cbd5e1;background:#f8fafc}
+  .owb-dlg-btn.pri{background:#0f9d6e;border-color:#0f9d6e;color:#fff}
+  .owb-dlg-btn.pri:hover{background:#0b8a5f}
   .owb-pv-scroll{flex:1;overflow:auto;padding:16px;display:flex;justify-content:center;align-items:flex-start}
 
   /* 预览卡片（复刻 V5.7） */
@@ -4459,7 +4473,7 @@ OWB_CHANGELOG_END */
               </div>
             </div>
           </aside>
-          <div class="owb-pv-wrap"><div class="owb-pv-badge">实时预览</div><button class="owb-shot-btn" id="owb-shot" title="全屏干净展示日报，方便一次截全">📷 截图模式</button><div class="owb-pv-scroll"><div class="report-preview" id="owb-preview"></div></div></div>
+          <div class="owb-pv-wrap"><div class="owb-pv-badge">实时预览</div><div class="owb-shot-btns"><button class="owb-shot-btn" id="owb-copy-img" title="把整张日报截成图片并复制到剪贴板">📷 复制日报图片</button><button class="owb-shot-btn" id="owb-save-img" title="把整张日报截成 PNG 下载">💾 存为图片</button></div><div class="owb-pv-scroll"><div class="report-preview" id="owb-preview"></div></div></div>
         </div>
       </div>
     </div>
@@ -6744,14 +6758,13 @@ OWB_CHANGELOG_END */
     return '<svg xmlns="http://www.w3.org/2000/svg" width="'+w+'" height="'+h+'">'+
       '<foreignObject x="0" y="0" width="'+w+'" height="'+h+'">'+
       '<div xmlns="http://www.w3.org/1999/xhtml"><style><![CDATA['+css+
-      '\n.owb-shot-bar,.owb-shot-mask{display:none!important}'+
       '\n.report-preview{max-width:100%;box-shadow:none;margin:0;border-radius:0}'+
       ']]></style>'+xml+'</div></foreignObject></svg>';
   }
-  /* 渲染成 PNG（2 倍分辨率），回调 blob；失败时 toast 并回传 null */
-  function reportShotPng(box, cb){
-    var w=Math.round(box.offsetWidth||0)||480;
-    var h=Math.round(box.scrollHeight||box.offsetHeight||0)||600;
+  /* 渲染成 PNG（2 倍分辨率），回调 blob；w/h 不传时按元素自身测量 */
+  function reportShotPng(box, cb, w, h){
+    w=Math.round(w||box.offsetWidth||0)||480;
+    h=Math.round(h||box.scrollHeight||box.offsetHeight||0)||600;
     var svg=reportShotSvg(box, w, h);
     var done=false;
     function finish(err, blob){
@@ -6772,6 +6785,37 @@ OWB_CHANGELOG_END */
     };
     img.onerror=function(){ finish('SVG 渲染失败'); };
     img.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(svg);
+  }
+  /* 把当前日报克隆到一个离屏容器里，按完整内容高度量好尺寸——不在面板里滚动截断 */
+  function shotReportBox(){
+    var src=S('owb-preview'); if(!src) return null;
+    var w=Math.round(src.offsetWidth||0)||480;
+    var box=document.createElement('div'); box.className='report-preview';
+    box.innerHTML=src.innerHTML;
+    box.style.cssText='position:fixed;left:-100000px;top:0;width:'+w+'px;max-width:none;min-height:0;overflow:visible;'+
+      'border-radius:0;box-shadow:none;margin:0;background:#f8fafc;z-index:-1';
+    sr.appendChild(box);
+    var h=Math.ceil(Math.max(box.scrollHeight||0, box.offsetHeight||0))||600;
+    return {box:box, w:w, h:h};
+  }
+  /* 完成后的提醒弹窗：title/desc + 按钮列表 [{text, primary, onclick}] */
+  function shotDialog(title, desc, buttons){
+    var old=S('owb-dlg-m'); if(old){ try{ old.remove(); }catch(e){} }
+    var m=document.createElement('div'); m.className='owb-dlg-mask'; m.id='owb-dlg-m';
+    var d=document.createElement('div'); d.className='owb-dlg';
+    var ic=document.createElement('div'); ic.className='owb-dlg-ic'; ic.textContent='✓';
+    var t=document.createElement('div'); t.className='owb-dlg-t'; t.textContent=title;
+    var p=document.createElement('div'); p.className='owb-dlg-p'; p.textContent=desc;
+    var bar=document.createElement('div'); bar.className='owb-dlg-b';
+    (buttons&&buttons.length?buttons:[{text:'好的',primary:true}]).forEach(function(b){
+      var el=document.createElement('button'); el.className='owb-dlg-btn'+(b.primary?' pri':''); el.textContent=b.text;
+      el.onclick=function(){ try{ m.remove(); }catch(e){} if(b.onclick) b.onclick(); };
+      bar.appendChild(el);
+    });
+    d.appendChild(ic); d.appendChild(t); d.appendChild(p); d.appendChild(bar);
+    m.appendChild(d); sr.appendChild(m);
+    m.onclick=function(e){ if(e.target===m){ try{ m.remove(); }catch(e){} } };
+    return m;
   }
   function reportText(){
     var r=state.report, fail=fcnt(), L=[];
@@ -7069,70 +7113,50 @@ OWB_CHANGELOG_END */
     S('r-hasTodo').onchange=function(){ readReportForm(); renderPreview(); };
     S('owb-add-todo').onclick=function(){ state.report.todos.push({shop:'',content:''}); renderTodos(); renderPreview(); storeSet(KEY_RP,state.report); };
     S('owb-add-issue').onclick=function(){ state.report.issues.push({category:'连接器异常',name:'',reason:'',tagStatus:'ops_processing'}); renderIssues(); renderPreview(); storeSet(KEY_RP,state.report); };
-    /* 截图模式：全屏干净展示整张日报（无侧栏/边框/滚动），支持一键存为图片 / 复制图片 / 打印 / 复制文字 */
-    S('owb-shot').onclick=function(){
-      var src=S('owb-preview'); if(!src){ toast('日报还没生成'); return; }
-      var mask=document.createElement('div'); mask.className='owb-shot-mask';
-      var bar=document.createElement('div'); bar.className='owb-shot-bar';
-      var bImg=document.createElement('button'); bImg.id='owb-shot-png'; bImg.textContent='💾 存为图片 PNG';
-      var bClip=document.createElement('button'); bClip.id='owb-shot-clip'; bClip.textContent='📋 复制图片';
-      var bPrint=document.createElement('button'); bPrint.textContent='🖨 打印/存 PDF';
-      var bCopy=document.createElement('button'); bCopy.textContent='📋 复制日报文字';
-      var bClose=document.createElement('button'); bClose.textContent='✕ 退出';
-      bar.appendChild(bImg); bar.appendChild(bClip); bar.appendChild(bPrint); bar.appendChild(bCopy); bar.appendChild(bClose);
-      var box=document.createElement('div'); box.className='report-preview';
-      box.innerHTML=src.innerHTML;                 /* 复制当前日报的完整渲染结果 */
-      mask.appendChild(bar); mask.appendChild(box);
-      sr.appendChild(mask);
-      function close(){ try{ mask.remove(); }catch(e){} try{ document.removeEventListener('keydown',onKey); }catch(e){} }
-      function onKey(e){ if(e.key==='Escape') close(); }
-      document.addEventListener('keydown',onKey);
-      bClose.onclick=close;
-      mask.onclick=function(e){ if(e.target===mask) close(); };
-      bImg.onclick=function(){
-        toast('正在生成图片…');
-        reportShotPng(box, function(blob){
-          if(!blob) return;
-          try{
-            var url=URL.createObjectURL(blob);
-            var a=document.createElement('a'); a.href=url;
-            var d=String((state.report&&state.report.date)||todayStr()).replace(/[^0-9-]/g,'')||todayStr();
-            a.download='运维日报_'+d+'.png';
-            document.body.appendChild(a); a.click(); a.remove();
-            setTimeout(function(){ try{ URL.revokeObjectURL(url); }catch(e){} }, 5000);
-            toast('已生成图片并开始下载：'+a.download);
-          }catch(e){ toast('下载失败：可用 Win+Shift+S 直接截这张'); }
-        });
-      };
-      bClip.onclick=function(){
-        if(!navigator.clipboard || !window.ClipboardItem){ toast('当前浏览器不支持复制图片，请用「存为图片 PNG」'); return; }
-        toast('正在生成图片…');
-        reportShotPng(box, function(blob){
-          if(!blob) return;
-          try{
-            navigator.clipboard.write([new ClipboardItem({'image/png':blob})]).then(
-              function(){ toast('日报图片已复制，可直接粘贴'); },
-              function(e){ toast('复制失败：'+((e&&e.message)||'')+'，请用「存为图片 PNG」'); }
-            );
-          }catch(e){ toast('复制失败，请用「存为图片 PNG」'); }
-        });
-      };
-      bPrint.onclick=function(){
-        var w=window.open('','_blank');
-        if(!w){ toast('浏览器拦了新窗口，请允许弹出后重试'); return; }
-        var html='<!doctype html><html><head><meta charset="utf-8"><title>运维日报</title><style>'+CSS+
-          '\nbody{background:#fff;margin:0;padding:0}\n.report-preview{max-width:100%;box-shadow:none;border-radius:0}\n.owb-shot-bar{display:none}'+
-          '</style></head><body>'+box.outerHTML+'</body></html>';
-        try{ w.document.write(html); w.document.close(); setTimeout(function(){ try{ w.print(); }catch(e){} },350); }
-        catch(e){ toast('打印失败，可直接截图这张日报'); }
-      };
-      bCopy.onclick=function(){
-        var txt=reportText(); var ta=document.createElement('textarea'); ta.value=txt;
-        sr.appendChild(ta); ta.select();
-        var okCopy=false; try{ okCopy=document.execCommand('copy'); }catch(e){}
-        ta.remove(); toast(okCopy?'日报文字已复制':'复制失败，可直接截图这张日报');
-      };
-      toast('截图模式：可用 Win+Shift+S 一次截全，Esc 退出');
+    /* 日报截图：直接复制/保存整张日报图片（不需要截图模式） */
+    function exportReportPng(cb){
+      var src=S('owb-preview'); if(!src || !String(src.innerHTML||'').trim()){ toast('日报还没生成，先去「一键生成日报」'); return; }
+      var m=shotReportBox(); if(!m){ toast('日报还没生成'); return; }
+      toast('正在生成日报图片…');
+      reportShotPng(m.box, function(blob){
+        try{ m.box.remove(); }catch(e){}
+        if(!blob) return;
+        if(cb) cb(blob);
+      }, m.w, m.h);
+    }
+    function saveReportPng(blob){
+      var url=URL.createObjectURL(blob);
+      var a=document.createElement('a'); a.href=url;
+      var d=String((state.report&&state.report.date)||todayStr()).replace(/[^0-9-]/g,'')||todayStr();
+      a.download='运维日报_'+d+'.png';
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(function(){ try{ URL.revokeObjectURL(url); }catch(e){} }, 5000);
+      return a.download;
+    }
+    S('owb-copy-img').onclick=function(){
+      if(!navigator.clipboard || !window.ClipboardItem){ toast('当前浏览器不支持复制图片，请用「💾 存为图片」'); return; }
+      exportReportPng(function(blob){
+        function fallbackSave(){
+          try{ saveReportPng(blob); shotDialog('图片已保存','浏览器不允许复制图片，已改为保存 PNG（整张日报完整截取），可在下载文件夹查看。',[{text:'好的',primary:true}]); }
+          catch(err){ toast('保存失败，可直接用 Win+Shift+S 截图'); }
+        }
+        try{
+          navigator.clipboard.write([new ClipboardItem({'image/png':blob})]).then(function(){
+            shotDialog('日报图片已复制','整张日报已完整复制到剪贴板，可直接粘贴到微信 / 飞书 / 文档。',[
+              {text:'存为 PNG',primary:true,onclick:function(){ try{ saveReportPng(blob); toast('已保存 PNG 图片'); }catch(e){ toast('保存失败，可直接粘贴图片'); } }},
+              {text:'好的'}
+            ]);
+          }, fallbackSave);
+        }catch(e){ fallbackSave(); }
+      });
+    };
+    S('owb-save-img').onclick=function(){
+      exportReportPng(function(blob){
+        try{
+          var name=saveReportPng(blob);
+          shotDialog('日报图片已保存', '整张日报已完整截取为图片：'+name+'（在浏览器下载文件夹里）。', [{text:'好的',primary:true}]);
+        }catch(e){ toast('保存失败，可直接用 Win+Shift+S 截图'); }
+      });
     };
     /* 一键拉取问题：把当天登记记录里的问题灌进日报，保留手工已填的条目（按名称+详情去重） */
     S('owb-pull-issues').onclick=function(){
