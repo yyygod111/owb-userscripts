@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.66
+// @version      1.14.67
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.67": {
+    "date": "2026-12-15",
+    "summary": "日报新增「截图模式」：全屏干净展示整张日报，一次截全，不用在面板里滚来滚去。",
+    "items": [
+      {"tag":"新增","title":"截图模式按钮","desc":"预览区右上角加「📷 截图模式」，点开后全屏只显示一张日报、没有侧栏和滚动条，按 Win+Shift+S 一次就能截全，Esc 退出。"},
+      {"tag":"新增","title":"打印存 PDF / 复制文字","desc":"截图模式里还能一键打印或另存 PDF、复制日报文字，方便发给同事。"}
+    ]
+  },
   "1.14.66": {
     "date": "2026-12-15",
     "summary": "日报新增「一键拉取问题」：把当天登记记录里的问题/待办灌进日报，不再手动一条条加。",
@@ -395,8 +403,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.66';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.66'; }
+      return v?String(v):'1.14.67';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.67'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -4096,6 +4104,14 @@ OWB_CHANGELOG_END */
   .owb-pv-wrap{flex:1;background:#eef2f7;position:relative;overflow:hidden;display:flex;flex-direction:column;min-width:0;
     border:1px solid #e8ecf2;border-radius:10px}
   .owb-pv-badge{position:absolute;top:10px;right:12px;background:rgba(15,23,42,.7);color:#fff;font-size:10px;padding:3px 10px;border-radius:20px;z-index:3;pointer-events:none}
+  .owb-shot-btn{position:absolute;top:9px;left:12px;z-index:4;background:rgba(15,23,42,.72);color:#fff;border:0;border-radius:20px;font-size:11px;font-weight:600;padding:4px 12px;cursor:pointer}
+  .owb-shot-btn:hover{background:#0f9d6e}
+  /* 截图模式：盖住整个面板，只留一张干净日报，方便一次截全 */
+  .owb-shot-mask{position:fixed;inset:0;z-index:2147483000;background:#eef2f7;overflow:auto;padding:46px 18px 30px;box-sizing:border-box}
+  .owb-shot-bar{position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:2147483001;display:flex;gap:10px;background:rgba(15,23,42,.86);border-radius:24px;padding:7px 14px;box-shadow:0 4px 16px rgba(0,0,0,.22)}
+  .owb-shot-bar button{background:#fff;color:#0f172a;border:0;border-radius:18px;padding:6px 16px;font-size:12px;font-weight:600;cursor:pointer}
+  .owb-shot-bar button:hover{background:#0f9d6e;color:#fff}
+  .owb-shot-mask .report-preview{max-width:520px;margin:0 auto;box-shadow:0 10px 32px rgba(15,23,42,.16)}
   .owb-pv-scroll{flex:1;overflow:auto;padding:16px;display:flex;justify-content:center;align-items:flex-start}
 
   /* 预览卡片（复刻 V5.7） */
@@ -4435,7 +4451,7 @@ OWB_CHANGELOG_END */
               </div>
             </div>
           </aside>
-          <div class="owb-pv-wrap"><div class="owb-pv-badge">实时预览</div><div class="owb-pv-scroll"><div class="report-preview" id="owb-preview"></div></div></div>
+          <div class="owb-pv-wrap"><div class="owb-pv-badge">实时预览</div><button class="owb-shot-btn" id="owb-shot" title="全屏干净展示日报，方便一次截全">📷 截图模式</button><div class="owb-pv-scroll"><div class="report-preview" id="owb-preview"></div></div></div>
         </div>
       </div>
     </div>
@@ -7001,6 +7017,41 @@ OWB_CHANGELOG_END */
     S('r-hasTodo').onchange=function(){ readReportForm(); renderPreview(); };
     S('owb-add-todo').onclick=function(){ state.report.todos.push({shop:'',content:''}); renderTodos(); renderPreview(); storeSet(KEY_RP,state.report); };
     S('owb-add-issue').onclick=function(){ state.report.issues.push({category:'连接器异常',name:'',reason:'',tagStatus:'ops_processing'}); renderIssues(); renderPreview(); storeSet(KEY_RP,state.report); };
+    /* 截图模式：全屏干净展示整张日报（无侧栏/边框/滚动），方便一次截全 */
+    S('owb-shot').onclick=function(){
+      var src=S('owb-preview'); if(!src){ toast('日报还没生成'); return; }
+      var mask=document.createElement('div'); mask.className='owb-shot-mask';
+      var bar=document.createElement('div'); bar.className='owb-shot-bar';
+      var bPrint=document.createElement('button'); bPrint.textContent='🖨 打印/存 PDF';
+      var bCopy=document.createElement('button'); bCopy.textContent='📋 复制日报文字';
+      var bClose=document.createElement('button'); bClose.textContent='✕ 退出';
+      bar.appendChild(bPrint); bar.appendChild(bCopy); bar.appendChild(bClose);
+      var box=document.createElement('div'); box.className='report-preview';
+      box.innerHTML=src.innerHTML;                 /* 复制当前日报的完整渲染结果 */
+      mask.appendChild(bar); mask.appendChild(box);
+      sr.appendChild(mask);
+      function close(){ try{ mask.remove(); }catch(e){} try{ document.removeEventListener('keydown',onKey); }catch(e){} }
+      function onKey(e){ if(e.key==='Escape') close(); }
+      document.addEventListener('keydown',onKey);
+      bClose.onclick=close;
+      mask.onclick=function(e){ if(e.target===mask) close(); };
+      bPrint.onclick=function(){
+        var w=window.open('','_blank');
+        if(!w){ toast('浏览器拦了新窗口，请允许弹出后重试'); return; }
+        var html='<!doctype html><html><head><meta charset="utf-8"><title>运维日报</title><style>'+CSS+
+          '\nbody{background:#fff;margin:0;padding:0}\n.report-preview{max-width:100%;box-shadow:none;border-radius:0}\n.owb-shot-bar{display:none}'+
+          '</style></head><body>'+box.outerHTML+'</body></html>';
+        try{ w.document.write(html); w.document.close(); setTimeout(function(){ try{ w.print(); }catch(e){} },350); }
+        catch(e){ toast('打印失败，可直接截图这张日报'); }
+      };
+      bCopy.onclick=function(){
+        var txt=reportText(); var ta=document.createElement('textarea'); ta.value=txt;
+        sr.appendChild(ta); ta.select();
+        var okCopy=false; try{ okCopy=document.execCommand('copy'); }catch(e){}
+        ta.remove(); toast(okCopy?'日报文字已复制':'复制失败，可直接截图这张日报');
+      };
+      toast('截图模式：可用 Win+Shift+S 一次截全，Esc 退出');
+    };
     /* 一键拉取问题：把当天登记记录里的问题灌进日报，保留手工已填的条目（按名称+详情去重） */
     S('owb-pull-issues').onclick=function(){
       var rs=dayScoped();
