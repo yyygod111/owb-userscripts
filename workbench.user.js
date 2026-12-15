@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.82
+// @version      1.14.83
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.83": {
+    "date": "2026-12-15",
+    "summary": "归档日取运行详情里该任务第一次运行记录的日期；严格区分运行时间与业务日期范围。",
+    "items": [
+      {"tag":"修复","title":"按第一次运行记录归档","desc":"归档日取运行详情明细里该任务最早一次运行(startTime，带时分秒)的日期，不是业务日期范围(2026-12-07~12-13)，也不是最新一次运行。"},
+      {"tag":"修复","title":"兼容运行时间字段名","desc":"运行时间字段兼容 startTime/lastStartTime/runStartTime，只认带时分秒的值，排除纯日期/业务日期范围。"}
+    ]
+  },
   "1.14.82": {
     "date": "2026-12-15",
     "summary": "修复归档日被历史成功行污染：历史回看不再改归档日、不误结案今天失败、不反复登记。",
@@ -524,8 +532,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.82';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.82'; }
+      return v?String(v):'1.14.83';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.83'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -1828,10 +1836,20 @@ OWB_CHANGELOG_END */
             var rs=((j&&j.bizData)||{}).records||[];
             for(var i=0;i<rs.length;i++){
               var row=rs[i];
-              /* 只认运行时间 startTime + 结束时间 endTime，绝不碰 bizStartTime/bizEndTime */
-              if(!row.endTime) continue;         /* 运行中/待运行不算跑完 */
-              var s=String(row.startTime||'').slice(0,10);
-              if(s && (!found || s<found)) found=s;
+              /* 必须有结束时间才算跑完；结束时间也用多字段兜底 */
+              var endRaw=String(row.endTime||row.lastEndTime||'');
+              if(!endRaw) continue;              /* 运行中/待运行不算跑完 */
+              /* ★运行时间字段多候选：运行详情表头「最近运行开始时间」= startTime，
+                 有的接口版本返回 lastStartTime / runStartTime / exeOrderStartTime。
+                 只认带时分秒的「YYYY-MM-DD HH:mm」值（运行时间特征），
+                 排除纯日期/范围（业务日期 bsdateSt~bsdateEt，如 2026-12-07~2026-12-13）。 */
+              var cands=[row.startTime,row.lastStartTime,row.runStartTime,row.exeOrderStartTime];
+              for(var ci=0;ci<cands.length;ci++){
+                var raw=String(cands[ci]||'');
+                if(!/^\d{4}-\d{2}-\d{2}\s+\d{1,2}:\d{2}/.test(raw)) continue;
+                var s=raw.slice(0,10);
+                if(s && (!found || s<found)) found=s;
+              }
             }
           }).catch(function(){});
       });
