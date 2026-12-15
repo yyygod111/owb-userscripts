@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.76
+// @version      1.14.77
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.77": {
+    "date": "2026-12-15",
+    "summary": "加「一键修正归档日」：手动强制按运行明细把每条失败记录归到第一次运行那天，绕开所有自动链路的缓存/节流。",
+    "items": [
+      {"tag":"新增","title":"一键修正归档日","desc":"油猴菜单新增「一键修正归档日（按首次运行时间）」：强制查运行明细接口，把每条失败记录的归档日改成该任务第一次真正运行那天，并把新旧日期列出来给你核对。"},
+      {"tag":"说明","title":"兜底自动链路","desc":"自动巡检的归档修正可能因缓存/节流/接口抖动没赶上，这个手动命令无条件重算一次，点一下立即生效。"}
+    ]
+  },
   "1.14.76": {
     "date": "2026-12-15",
     "summary": "归档日终于按第一次运行时间：改查运行详情明细接口，逐次运行取最早，不再被主表的「最近运行」覆盖。",
@@ -477,8 +485,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.76';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.76'; }
+      return v?String(v):'1.14.77';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.77'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -1796,6 +1804,40 @@ OWB_CHANGELOG_END */
         if(cb) cb();
       },function(){ if(cb) cb(); });
     }catch(e){ if(cb) cb(); }
+  }
+
+  /* 一键修正归档日：绕开节流/缓存/会话标记，直接对每条失败记录查运行明细，
+     把 runDay 改成该任务第一次真正运行（有结束时间）那天。油猴菜单可手动触发，
+     用于自动链路万一没赶上时的一次性兜底。返回 Promise，便于打印结果。 */
+  function forceFixArchiveDays(){
+    var rs=(state.records||[]).filter(function(r){
+      return r && r.auto && inScope(r);
+    });
+    var days=backDays(60).reverse(), chain=Promise.resolve(), result=[];
+    rs.forEach(function(r){
+      chain=chain.then(function(){
+        return new Promise(function(res){
+          function apply(jid, day){
+            var before=String(r.runDay||'').slice(0,10);
+            if(day && before!==day){ r.runDay=day; }
+            result.push((r.taskName||r.taskKey||'?')+'：'+before+' → '+(day||before)+(day?('（jobUuid='+jid+'）'):'（明细未查到）'));
+            res();
+          }
+          function go(jid){
+            if(!jid){ result.push((r.taskName||'?')+'：找不到 jobUuid，跳过'); res(); return; }
+            delete FIRST_DAY_CACHE[jid]; delete FIRST_DAY_SYNCED[r.id];
+            queryFirstRunDay(jid, days, function(day){ apply(jid, day); });
+          }
+          if(r.jobUuid) go(r.jobUuid);
+          else findJobUuidByName(r.taskName, days).then(go, function(){ go(''); });
+        });
+      });
+    });
+    return chain.then(function(){
+      try{ storeSet(KEY_R,state.records); }catch(e){}
+      try{ renderRecords(); renderWorklog(); }catch(e){}
+      return result;
+    });
   }
 
   /* ============ 页面数据抓取 ============ */
@@ -6730,7 +6772,8 @@ OWB_CHANGELOG_END */
       tkUrl:tkUrl, tkBase:function(){ return tkBase(); },
       setTkBase:function(u){ state.tkBase=String(u||''); try{ storeSet(KEY_TKB,state.tkBase); }catch(e){} return tkUrl(); },
       tkDom:function(){ return tkFromDom(document); }, tkApi:tkApiUrls,
-      applyTk:function(){ return applyTicketsToRecords(tkScopeItems()); } };
+      applyTk:function(){ return applyTicketsToRecords(tkScopeItems()); },
+      fixArchive:function(){ return forceFixArchiveDays().then(function(r){ console.log(r.join('\n')); return r; }); } };
   }catch(e){}
   function startMonitor(){
     if(monTimer){ clearInterval(monTimer); monTimer=null; }
@@ -7468,6 +7511,19 @@ OWB_CHANGELOG_END */
       GM_registerMenuCommand('打开/关闭 运维日报工作台', function(){ togglePage(); });
       GM_registerMenuCommand('检查脚本更新', function(){ checkUpdate(true); });
       GM_registerMenuCommand('诊断更新检查（复制结果发我）', function(){ diagnoseUpdate(); });
+      GM_registerMenuCommand('一键修正归档日（按首次运行时间）', function(){
+        toast('正在按运行明细修正归档日…');
+        forceFixArchiveDays().then(function(lines){
+          var txt='归档日修正结果：\n'+(lines.length?lines.join('\n'):'(当前门户没有自动失败记录)');
+          try{
+            var ta=document.createElement('textarea'); ta.value=txt;
+            ta.style.cssText='position:fixed;left:8px;top:8px;width:90vw;height:70vh;z-index:2147483647';
+            document.body.appendChild(ta); ta.focus(); ta.select();
+            var ok=false; try{ ok=document.execCommand('copy'); }catch(e){}
+            if(!ok) window.prompt('复制结果发我：',txt); else { ta.remove(); toast('归档日已按运行明细修正，结果已复制'); }
+          }catch(e){ window.prompt('复制结果发我：',txt); }
+        });
+      });
       GM_registerMenuCommand('设置更新检查地址', function(){
         var cur=updateSourceUrl();
         var v=window.prompt('脚本更新检查地址（.user.js 的网址）；留空则自动用安装来源：', cur||'');
