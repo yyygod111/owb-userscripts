@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.93
+// @version      1.14.94
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.94": {
+    "date": "2026-12-16",
+    "summary": "报错详情逐个运行记录/逐个 work 试，拿到非空报错为止；加清缓存手动重抓命令。",
+    "items": [
+      {"tag":"修复","title":"多运行记录时取到失败那次的报错","desc":"同一任务有多条运行记录（失败后重试成功），以前只取第一条的 work，可能拿到空的。现在遍历所有运行记录的所有 work，失败 work 优先，直到取到非空报错。"},
+      {"tag":"修复","title":"兼容报错字段名","desc":"报错文本字段兼容 errMessage/message/description/errMsg；手动「全量巡检」和菜单「重新抓取报错原因（清缓存）」会清掉报错缓存重新抓。"}
+    ]
+  },
   "1.14.93": {
     "date": "2026-12-16",
     "summary": "修复历史任务报错详情拉不到：按行所属日期查运行详情，并通过 work/list 展开 workUuid 再取报错。",
@@ -611,8 +619,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.93';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.93'; }
+      return v?String(v):'1.14.94';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.94'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -2729,7 +2737,7 @@ OWB_CHANGELOG_END */
     var groups=[], idx={};
     (list||[]).forEach(function(x){
       var ec=String(x.errCode==null?'':x.errCode).trim();
-      var msg=String(x.errMessage==null?'':x.errMessage).trim();
+      var msg=String(x.errMessage==null?'':(x.errMessage||x.message||x.description||x.errMsg||'')).trim();
       var dmsg=String(x.fileCollectionErrorMessage==null?'':x.fileCollectionErrorMessage).trim();
       var dbm=String(x.dbMsg==null?'':x.dbMsg).trim();
       var fc=x.fileCollectionStatus, db=x.dbStatus;
@@ -2773,48 +2781,69 @@ OWB_CHANGELOG_END */
         .then(function(r){ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); })
         .then(function(j){ if(!j || String(j.code)!=='10000') throw new Error((j&&j.msg)||'接口异常'); return j.bizData; });
     }
-    /* 范围任务可能几天前跑的、今天已不在列表里：依次试记录日期，直到拿到 workUuid。
-       ★日期优先用行所属的日期（tabDay/histDay/runDay），不能只用今天（12-16 查 12-14 的任务查不到）。 */
+    /* 日期优先用行所属日期（tabDay/histDay/runDay），不只查今天 */
     var days=[];
     var d0=row.days||[row.tabDay,row.histDay,row.runDay];
     d0.forEach(function(d){ d=String(d||'').slice(0,10); if(d && days.indexOf(d)<0) days.push(d); });
     if(!days.length) days=[todayStr()];
-    var chain=Promise.reject(new Error('没有可用日期'));
+    var result='';
+    var chain=Promise.resolve();
+    /* 逐个日期 → 运行详情里的每条运行记录(不同 exeOrderUuid) → 每个 work → work/result/new，
+       直到拿到非空报错（同一任务有多条运行记录，第一条可能已重试成功没有报错块）。 */
     days.forEach(function(day){
-      chain=chain.catch(function(){
+      chain=chain.then(function(){
+        if(result) return;
         return post('/frameWorkPortal/opt/qymall/1.0.0/job/record/detail/new',
-          {pageNo:1,pageSize:20,jobUuid:row.jobUuid,dateTime:day})
+          {pageNo:1,pageSize:30,jobUuid:row.jobUuid,dateTime:day})
           .then(function(b){
-            var rs=b.records||[], wu='', eo='';
-            for(var i=0;i<rs.length;i++){
-              if(!wu && rs[i].workUuid) wu=rs[i].workUuid;
-              if(!eo && rs[i].exeOrderUuid) eo=rs[i].exeOrderUuid;
+            var rs=(b&&b.records)||[];
+            var orders=[], direct=[];
+            rs.forEach(function(r){
+              if(!r) return;
+              var eo=String(r.exeOrderUuid||r.executeOrderUuid||'').trim();
+              if(eo && orders.indexOf(eo)<0) orders.push(eo);
+              var wu=String(r.workUuid||'').trim();
+              if(wu && direct.indexOf(wu)<0) direct.push(wu);
+            });
+            function tryWork(wu){
+              if(!wu || result) return Promise.resolve();
+              return post('/frameWorkPortal/opt/qymall/1.0.0/work/result/new',{isProcess:'N',status:0,pageNo:1,pageSize:500,workUuid:wu})
+                .then(function(b2){
+                  if(result) return;
+                  var list=(((b2&&b2.output)||{}).result)||(b2&&b2.result)||[];
+                  var txt=buildErrFromDetails(list);
+                  if(txt) result=txt;
+                }).catch(function(){});
             }
-            if(wu) return wu;
-            if(!eo) throw new Error('这天没有可用的 workUuid/exeOrderUuid');
-            /* 详情记录一般只有 exeOrderUuid → 用 work/list 展开当次执行的 work，优先取运行失败的那个 */
-            return post('/frameWorkPortal/opt/qymall/1.0.0/job/record/work/list', {exeOrderUuid:eo})
-              .then(function(b2){
-                var ws=Array.isArray(b2)?b2:((b2&&(b2.records||b2.list||b2.works))||[]);
-                var pick='';
-                for(var i=0;i<ws.length;i++){ var w=ws[i]; if(w && w.workUuid && Number(w.rpaStatus)===3){ pick=w.workUuid; break; } }
-                if(!pick){ for(var j=0;j<ws.length;j++){ var w2=ws[j]; if(w2 && w2.workUuid){ pick=w2.workUuid; break; } } }
-                if(!pick) throw new Error('work/list 没有 workUuid');
-                return pick;
+            var p=Promise.resolve();
+            direct.forEach(function(wu){ p=p.then(function(){ return tryWork(wu); }); });
+            orders.forEach(function(eo){
+              p=p.then(function(){
+                if(result) return;
+                return post('/frameWorkPortal/opt/qymall/1.0.0/job/record/work/list',{exeOrderUuid:eo})
+                  .then(function(b2){
+                    var ws=Array.isArray(b2)?b2:((b2&&(b2.records||b2.list||b2.works))||[]);
+                    /* 失败 work 优先，其余兜底 */
+                    var sorted=ws.slice().sort(function(a,b){ return (Number(b&&b.rpaStatus)===3?1:0)-(Number(a&&a.rpaStatus)===3?1:0); });
+                    var q=Promise.resolve();
+                    sorted.forEach(function(w){
+                      q=q.then(function(){ return tryWork(w&&w.workUuid?(String(w.workUuid).trim()):''); });
+                    });
+                    return q;
+                  }).catch(function(){});
               });
-          });
+            });
+            return p;
+          }).catch(function(){});
       });
     });
-    var workP=chain
-      .then(function(wu){ return post('/frameWorkPortal/opt/qymall/1.0.0/work/result/new',{isProcess:'N',status:0,pageNo:1,pageSize:500,workUuid:wu}); })
-      .then(function(b){ return buildErrFromDetails(((b&&b.output)||{}).result||[]); });
-    var timer=new Promise(function(_,rej){ setTimeout(function(){ rej(new Error('报错明细超时')); },12000); });
-    return Promise.race([workP,timer]).then(function(txt){
-      ERR_API_CACHE[key]={at:Date.now(),txt:txt||''};
-      return txt||'';
+    var timer=new Promise(function(_,rej){ setTimeout(function(){ rej(new Error('报错明细超时')); },15000); });
+    return Promise.race([chain, timer]).then(function(){
+      ERR_API_CACHE[key]={at:Date.now(),txt:result||''};
+      return result||'';
     }).catch(function(){
-      ERR_API_CACHE[key]={at:Date.now(),txt:''};
-      return '';
+      ERR_API_CACHE[key]={at:Date.now(),txt:result||''};
+      return result||'';
     });
   }
 
@@ -6929,8 +6958,8 @@ OWB_CHANGELOG_END */
   function monScan(auto){
     if(monBusy) return;
     if(scraping) return;
-    /* 手动点巡检时清掉「5 分钟内不重试」的缓存，保证每次都重新试着读报错 */
-    if(!auto){ ERR_TRY={}; }
+    /* 手动点巡检时清掉「5 分钟内不重试」和报错结果缓存，保证每次都重新试着读报错 */
+    if(!auto){ ERR_TRY={}; try{ ERR_API_CACHE={}; }catch(e){} LAST_ERR_BACKFILL=0; }
     /* 浏览器标签切到后台时不翻页，回来再补 */
     if(auto && document.hidden) return;
     /* 自动巡检时，你正在门户里填表单/搜索就先让路，别把页面翻走 */
@@ -7773,6 +7802,21 @@ OWB_CHANGELOG_END */
       GM_registerMenuCommand('打开/关闭 运维日报工作台', function(){ togglePage(); });
       GM_registerMenuCommand('检查脚本更新', function(){ checkUpdate(true); });
       GM_registerMenuCommand('诊断更新检查（复制结果发我）', function(){ diagnoseUpdate(); });
+      GM_registerMenuCommand('重新抓取报错原因（清缓存）', function(){
+        try{ ERR_API_CACHE={}; ERR_TRY={}; LAST_ERR_BACKFILL=0; }catch(e){}
+        toast('正在按各自日期重新抓取报错原因…');
+        var rs=(state.records||[]).filter(function(r){ return r && r.auto && inScope(r) && (r.jobUuid||r.taskName); }).slice(0,20);
+        var i=0;
+        (function next(){
+          if(i>=rs.length){ try{ storeSet(KEY_R,state.records); renderRecords(); renderWorklog(); }catch(e){} toast('报错原因抓取完成'); return; }
+          var r=rs[i++];
+          jobErrDetail({jobUuid:r.jobUuid, start:String(r.lastFailAt||r.createdAt||''),
+            days:[r.tabDay,r.runDay,dayOf(r.createdAt),todayStr()].filter(Boolean), taskName:r.taskName}).then(function(txt){
+            if(txt){ r.err=txt; }
+            next();
+          }, next);
+        })();
+      });
       GM_registerMenuCommand('从日报恢复历史登记记录', function(){
         var n=restoreFromReport();
         try{ renderRecords(); renderWorklog(); }catch(e){}
