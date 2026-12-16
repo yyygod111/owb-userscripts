@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.94
+// @version      1.14.95
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.95": {
+    "date": "2026-12-16",
+    "summary": "结案时间显示具体日期；工作内容话术按任务状态不同。",
+    "items": [
+      {"tag":"修复","title":"结案时间带日期","desc":"「已恢复：16:58（自动结案）」改成「已恢复：2026-12-14 16:58（自动结案）」，新写入的自动结案和工单完成都带日期；老的只有时间的记录用结案时间自动补出日期显示。"},
+      {"tag":"修复","title":"话术按状态区分","desc":"处理中→已定位原因并跟进重试；已处理/已完成→已定位原因并处理完成；待客户反馈→已定位原因，待客户反馈确认；未开始/阻塞暂停→已定位原因，等待任务恢复。日报汇总也按状态分别成句。"}
+    ]
+  },
   "1.14.94": {
     "date": "2026-12-16",
     "summary": "报错详情逐个运行记录/逐个 work 试，拿到非空报错为止；加清缓存手动重抓命令。",
@@ -619,8 +627,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.94';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.94'; }
+      return v?String(v):'1.14.95';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.95'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -4252,7 +4260,7 @@ OWB_CHANGELOG_END */
          自动监测的记录以「运行记录」两列状态为准，不被工单状态覆盖 */
       if(tkIsDone(t.status) && !stResolved(r.status) && /^\[工单\]/.test(r.content||'')){
         r.status='已处理'; r.resolvedAt=Date.now();
-        r.note='工单已完成：'+nowTime()+'（自动结案）';
+        r.note='工单已完成：'+dayOf(Date.now())+' '+nowTime()+'（自动结案）';
         changed=true;
       }
       if(changed) n++;
@@ -4296,7 +4304,7 @@ OWB_CHANGELOG_END */
       createdAt:tkTimeOf(t.ctime)||Date.now(), auto:false, autoGen:true,
       ticket:t.title, ticketStatus:t.status||'', orderNo:t.orderNo||''
     };
-    if(stTk==='已处理'){ rec.resolvedAt=Date.now(); rec.note='工单已完成（同步时自动结案）'; }
+    if(stTk==='已处理'){ rec.resolvedAt=Date.now(); rec.note='工单已完成（'+dayOf(Date.now())+' '+nowTime()+' 自动结案）'; }
     state.records.push(rec);
     return true;
   }
@@ -6232,7 +6240,7 @@ OWB_CHANGELOG_END */
           '<div class="owb-content">'+esc(contentText(r)||'（未填工作内容）')+'</div>'+
           ((r.auto && !r.err)?('<div class="owb-err miss">'+(r.ticket?'已关联工单「'+(r.ticket.length>18?r.ticket.slice(0,18)+'…':r.ticket)+'」，但工单里也没有「错误详情」· 点「编辑」可手填':'点「编辑」可手填失败原因，或点「诊断」把结果发我')+'</div>'):'')+
           (risk?'<div class="owb-risk">'+esc(risk)+'</div>':'')+
-          (r.note?'<div class="owb-risk" style="background:#eef7f2;border-color:#cfeade;color:#0f7a59">'+esc(r.note)+'</div>':'')+
+          (displayNote(r)?'<div class="owb-risk" style="background:#eef7f2;border-color:#cfeade;color:#0f7a59">'+esc(displayNote(r))+'</div>':'')+
           '<div class="owb-card-foot"><select class="owb-st owb-st-pick owb-st-'+esc(r.status)+'" data-st="'+esc(r.status)+'" title="点这里改处理状态（选项与日报一致）">'+statusOptions(r.status)+'</select>'+
           '<span class="owb-cat">'+esc(r.category)+'</span><span class="owb-ops">'+
           '<button class="edit">编辑</button><button class="del">删除</button></span></div></div>';
@@ -6334,9 +6342,30 @@ OWB_CHANGELOG_END */
         var m=/计划「([^」]+)」/.exec(c); if(m) nm=m[1];
       }
       return '日常运维：处理「'+(nm||'任务')+'」'+(shop?('（'+shop+'）'):'')+
-             '报错，已定位原因并跟进重试';
+             '报错，'+contentTail(r.status);
     }
     return c;
+  }
+  /* 话术按任务状态区分：处理中/已处理/待客户反馈/等待恢复 */
+  function contentTail(st){
+    st=String(st||'');
+    if(st==='已处理'||st==='已完成') return '已定位原因并处理完成';
+    if(st==='待客户反馈') return '已定位原因，待客户反馈确认';
+    if(st==='未开始'||st==='阻塞暂停') return '已定位原因，等待任务恢复';
+    return '已定位原因并跟进重试';
+  }
+  /* 结案说明带日期：老数据只有「已恢复：16:58」的，用 resolvedAt 补上 YYYY-MM-DD */
+  function displayNote(r){
+    var n=String((r&&r.note)||'');
+    if(!n) return '';
+    if(/\d{4}-\d{2}-\d{2}/.test(n)) return n;
+    var ts=num(r&&r.resolvedAt);
+    if(!ts) return n;
+    var d=new Date(ts);
+    var ds=dayOf(ts)+' '+String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0');
+    if(/^已恢复：\d{1,2}:\d{2}/.test(n)) return n.replace(/^已恢复：\d{1,2}:\d{2}/, '已恢复：'+ds);
+    if(/^工单已完成：\d{1,2}:\d{2}/.test(n)) return n.replace(/^工单已完成：\d{1,2}:\d{2}/, '工单已完成：'+ds);
+    return ds+' '+n;
   }
   /* 问题/风险：只写「失败原因」本身。
      以前写成「具体报错：连接器【X】；失败原因：Y」——连接器不是错误、两个标签又是一回事，
@@ -6360,12 +6389,15 @@ OWB_CHANGELOG_END */
       var g={},order=[];
       rs.forEach(function(r){
         var c=r.customer||'未命名', kd=kindOf(r), tt=(kd==='运维'?taskTypeOf(r):''), k=c+'|'+kd+'|'+tt;
-        if(!g[k]){ g[k]={cust:c,kind:kd,tt:tt,hours:0,autoN:0,notes:[],risks:{},rorder:[]}; order.push(k); }
+        if(!g[k]){ g[k]={cust:c,kind:kd,tt:tt,hours:0,autoN:0,autoSt:{},autoOrder:[],notes:[],risks:{},rorder:[]}; order.push(k); }
         var v=g[k];
         v.hours+=num(r.hours);
         if(r.auto){
-          /* 自动监测记录不再逐条重复「处理「X」报错…」，只数条数，由汇总层一句话概括 */
+          /* 自动监测记录按状态分别计数，汇总话术随状态不同 */
           v.autoN++;
+          var tl=contentTail(r.status);
+          if(!v.autoSt[tl]){ v.autoSt[tl]=0; v.autoOrder.push(tl); }
+          v.autoSt[tl]++;
         }else{
           var ct=contentText(r);
           if(ct && v.notes.indexOf(ct)<0) v.notes.push(ct);
@@ -6386,7 +6418,7 @@ OWB_CHANGELOG_END */
       });
       return order.map(function(k){
         var v=g[k], cont=[];
-        if(v.autoN) cont.push('日常运维：处理 '+v.autoN+' 个任务报错，已定位原因并跟进重试');
+        if(v.autoN) v.autoOrder.forEach(function(tl){ cont.push('日常运维：处理 '+v.autoSt[tl]+' 个任务报错，'+tl); });
         /* 手工记的内容（补数、巡查、工单进展）保留，去重后最多 3 条 */
         v.notes.slice(0,3).forEach(function(c){ cont.push(c); });
         if(v.notes.length>3) cont.push('等 '+v.notes.length+' 项');
@@ -6800,8 +6832,8 @@ OWB_CHANGELOG_END */
     if(!done) return false;
     r.status='已处理';
     r.resolvedAt=Date.now();
-    r.note='已恢复：'+nowTime()+'（自动结案）';
-    r.risk=(r.risk0||r.risk||'')+'；已于 '+nowTime()+' 恢复成功';
+    r.note='已恢复：'+dayOf(Date.now())+' '+nowTime()+'（自动结案）';
+    r.risk=(r.risk0||r.risk||'')+'；已于 '+dayOf(Date.now())+' '+nowTime()+' 恢复成功';
     try{ storeSet(KEY_R,state.records); }catch(e){}
     state.monitor.resolved=(state.monitor.resolved||0)+1;
     state.monitor.fails=(state.monitor.fails||[]).slice(0,19);
