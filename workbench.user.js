@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.100
+// @version      1.14.101
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -9,6 +9,7 @@
 // @match        http://127.0.0.1:8766/*
 // @match        http://10.20.2.61:8766/*
 // @match        https://owb-userscript.app.workbuddy.host/*
+// @match        https://alidocs.dingtalk.com/*
 // @updateURL     https://owb-userscript.app.workbuddy.host/workbench.user.js?sharecode=AR2FXIOUJM
 // @downloadURL   https://owb-userscript.app.workbuddy.host/workbench.user.js?sharecode=AR2FXIOUJM
 // @grant        GM_setValue
@@ -29,6 +30,15 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.101": {
+    "date": "2026-12-16",
+    "summary": "新增钉钉「工时登记」表单对接：门户一键生成时把当天工时文本存共享队列（按日期+租户追加不覆盖），钉钉表单页自动填入富文本框但不提交。",
+    "items": [
+      {"tag":"新增","title":"工时同步到钉钉表单","desc":"门户点「一键生成工时+日报」时，把当天工时文本全文写入油猴共享队列，按日期+租户各存一条、追加不覆盖。"},
+      {"tag":"新增","title":"钉钉页自动填入不提交","desc":"脚本加钉钉域名匹配；打开「工时登记」表单页自动把当天该租户的工时文本填进工作日报富文本框，归属组/带教组长留空手动选，不点提交按钮，由你手动提交新增一行。"},
+      {"tag":"新增","title":"诊断命令","desc":"钉钉页油猴菜单加「填入今天的工时文本（不提交）」和「诊断钉钉表单结构」，填不上时把结构复制发我。"}
+    ]
+  },
   "1.14.100": {
     "date": "2026-12-16",
     "summary": "随机分配绝不出现0小时；卡片工时可直接手动调整，手改的那条锁定，其余自动重分配且合计仍=当天总时长。",
@@ -665,8 +675,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.100';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.100'; }
+      return v?String(v):'1.14.101';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.101'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -674,6 +684,37 @@ OWB_CHANGELOG_END */
      新版虽然装上了，却永远没机会把新版本号写进共享存储，旧页面自然等不到自动刷新。
      这里在任何页面（包括本机安装页、工具页）都先写一次，让所有开着的标签页都能收到。 */
   var KEY_LAST_VER='last_seen_ver_v1', KEY_POPUP_VER='last_popup_ver_v1';
+  /* ===== 钉钉工时表单：共享存储（跨门户追加，不覆盖）=====
+     门户页每次「一键生成工时+日报」把当天工时文本全文 push 一条；钉钉表单页读取后填入，不提交。 */
+  var KEY_DING_Q='ding_worklog_queue_v1';
+  function dingGetQueue(){
+    try{
+      var raw=(typeof GM_getValue==='function')?GM_getValue(KEY_DING_Q,'[]'):localStorage.getItem('owb_'+KEY_DING_Q);
+      var arr=JSON.parse(raw||'[]'); return Array.isArray(arr)?arr:[];
+    }catch(e){ return []; }
+  }
+  function dingSaveQueue(arr){
+    try{
+      var raw=JSON.stringify(arr||[]);
+      if(typeof GM_setValue==='function') GM_setValue(KEY_DING_Q,raw);
+      else localStorage.setItem('owb_'+KEY_DING_Q,raw);
+    }catch(e){}
+  }
+  function dingPushWorklog(day, tenant, text){
+    if(!text) return false;
+    var q=dingGetQueue(), k=String(day||'')+'|'+String(tenant||'');
+    var hit=null;
+    for(var i=0;i<q.length;i++){ if(q[i] && q[i].key===k){ hit=q[i]; break; } }
+    if(hit){
+      /* 同一天同一租户：更新内容但保留它，不新增、也不动别的租户 */
+      if(hit.text!==text){ hit.text=text; hit.at=Date.now(); dingSaveQueue(q); }
+      return false;
+    }
+    q.push({key:k, day:String(day||''), tenant:String(tenant||''), text:text, at:Date.now(), submitted:false});
+    if(q.length>200) q=q.slice(q.length-200);
+    dingSaveQueue(q);
+    return true;
+  }
   function markInstalledVer(){
     try{
       var s=JSON.stringify(String(VER));
@@ -689,6 +730,85 @@ OWB_CHANGELOG_END */
     }catch(e){ return ''; }
   })();
   markInstalledVer();
+
+  /* ===== 钉钉「工时登记」表单页：独立轻量逻辑，只把当天工时文本填进富文本框，绝不点提交 ===== */
+  function isDingFormPage(){
+    try{
+      var h=String(location.hostname||'').toLowerCase(), u=String(location.href||'');
+      return h.indexOf('dingtalk.com')>=0 && (/alidocs\.dingtalk\.com/i.test(u) && /notable|form/i.test(u));
+    }catch(e){ return false; }
+  }
+  function todayYmd(){
+    var d=new Date();
+    return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+  }
+  function dingPickToday(q){
+    var day=todayYmd(), list=(q||[]).filter(function(x){ return x && x.day===day; });
+    if(!list.length) return null;
+    list.sort(function(a,b){ return (b.at||0)-(a.at||0); });
+    return list[0];
+  }
+  function dingTargetEditor(){
+    /* 富文本编辑器：优先 contenteditable 元素，其次 textarea，最后 iframe 内的 body */
+    var ed=null;
+    try{
+      var ces=document.querySelectorAll('[contenteditable="true"],[contenteditable=""]');
+      for(var i=0;i<ces.length;i++){ var e=ces[i]; if(e && typeof e.innerText!=='undefined'){ ed=e; break; } }
+      if(!ed){ var tas=document.querySelectorAll('textarea'); for(var j=0;j<tas.length;j++){ if(tas[j] && tas[j].offsetParent){ ed=tas[j]; break; } } }
+    }catch(e){}
+    return ed;
+  }
+  function dingFill(){
+    var q=dingGetQueue(), item=dingPickToday(q);
+    if(!item){ dingToast('钉钉待提交队列里没有今天的工时（先在门户点「一键生成工时+日报」）'); return; }
+    var ed=dingTargetEditor();
+    if(!ed){ dingToast('没找到工作日报输入框，点菜单「诊断钉钉表单」把结构发我'); return; }
+    var txt=String(item.text||'');
+    try{
+      if(typeof ed.value==='string' && ed.tagName==='TEXTAREA') ed.value=txt;
+      else ed.innerText=txt;                 /* 富文本用 innerText 写入，保留换行 */
+      ed.dispatchEvent(new Event('input',{bubbles:true}));
+      ed.dispatchEvent(new Event('change',{bubbles:true}));
+    }catch(e){ dingToast('填入失败：'+(e&&e.message||e)); return; }
+    dingToast('已填入 '+(item.day||'')+' · '+(item.tenant||'')+' 的工时文本（'+txt.length+' 字），未提交');
+  }
+  function dingToast(msg){
+    try{
+      var old=document.getElementById('owb-ding-toast');
+      if(old) old.parentNode.removeChild(old);
+      var d=document.createElement('div'); d.id='owb-ding-toast';
+      d.style.cssText='position:fixed;right:16px;top:16px;z-index:2147483647;max-width:420px;background:#0f172a;color:#fff;padding:10px 14px;border-radius:8px;font:13px/1.5 sans-serif;box-shadow:0 6px 24px rgba(0,0,0,.25)';
+      d.textContent=msg; document.body.appendChild(d);
+      setTimeout(function(){ if(d.parentNode) d.parentNode.removeChild(d); }, 5000);
+    }catch(e){}
+  }
+  function initDingForm(){
+    if(typeof GM_registerMenuCommand==='function'){
+      try{ GM_registerMenuCommand('OWB：填入今天的工时文本（不提交）', dingFill); }catch(e){}
+      try{ GM_registerMenuCommand('OWB：诊断钉钉表单结构', function(){
+        try{
+          var lines=['URL '+location.href,'TITLE '+document.title];
+          var ces=document.querySelectorAll('[contenteditable="true"],[contenteditable=""],textarea');
+          for(var i=0;i<ces.length && i<12;i++){
+            var e=ces[i];
+            lines.push('#'+i+' <'+e.tagName+'> id='+(e.id||'-')+' cls='+(String(e.className||'').slice(0,80))+' ph='+(e.getAttribute('placeholder')||'-'));
+          }
+          var ta=document.createElement('textarea'); ta.value=lines.join('\n');
+          ta.style.cssText='position:fixed;left:8px;top:8px;width:90vw;height:60vh;z-index:2147483647';
+          document.body.appendChild(ta); ta.focus(); ta.select(); dingToast('诊断信息已就绪（已选中，可复制）');
+        }catch(e){ dingToast('诊断失败：'+(e&&e.message||e)); }
+      }); }catch(e){}
+    }
+    setTimeout(function(){
+      var q=dingGetQueue(), item=dingPickToday(q);
+      if(item) dingToast('检测到今天 '+item.tenant+' 的工时文本已就绪，点菜单或下方按钮填入（不提交）');
+      var btn=document.createElement('button');
+      btn.textContent='OWB：填入今天工时（不提交）';
+      btn.style.cssText='position:fixed;right:16px;bottom:16px;z-index:2147483647;background:#0f9d6e;color:#fff;border:0;border-radius:20px;padding:8px 16px;font:13px sans-serif;cursor:pointer;box-shadow:0 4px 16px rgba(0,0,0,.2)';
+      btn.onclick=dingFill; document.body.appendChild(btn);
+    }, 1200);
+  }
+  if(isDingFormPage()){ initDingForm(); return; }
 
   /* ===== 只挂在业务站上：本地文件、本机端口是用户自己的工具页（数据核对/监控台），不注入 ===== */
   /* 可信业务站（其余站点只允许走「门户左侧菜单」这条路，插不进就不出现，避免在你的工具页乱贴入口） */
@@ -7333,6 +7453,13 @@ OWB_CHANGELOG_END */
     rp.issueTotal=rst.total; rp.resolvedCnt=rst.done; rp.openCnt=rst.open; rp.openBreak=openBreakTxt(rst);
     state.report=rp; storeSet(KEY_RP,rp);
     fillReportForm(); renderPreview(); renderWorklog();
+    /* ★同步到钉钉表单共享存储：当天工时文本全文，按日期+租户追加（不覆盖别的租户/日期） */
+    try{
+      var dingTxt=buildWorklog(state.wlMode)||buildWorklog('detail');
+      var dingDay=viewDay()||todayStr(), dingTenant=rp.clientName||scopeTenant()||'';
+      var added=dingPushWorklog(dingDay, dingTenant, dingTxt);
+      if(added) toast('已同步到钉钉待提交队列：'+dingDay+' · '+(dingTenant||'未命名'));
+    }catch(e){}
     /* 一键生成时也把顶部状态条与「页面运行统计」刷新掉，避免数据填进日报了还显示「还没抓取」 */
     if(d.ok){
       state.lastScrape=d; state.lastScrapeAt=Date.now();
