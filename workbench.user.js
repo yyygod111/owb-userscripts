@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.104
+// @version      1.14.105
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -30,6 +30,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.105": {
+    "date": "2026-12-16",
+    "summary": "修复没存 jobUuid 的老记录被排除在补抓之外；加报错抓取诊断命令定位接口卡点。",
+    "items": [
+      {"tag":"修复","title":"老记录也能补抓报错","desc":"补抓过滤不再要求必须有 jobUuid：老记录/DOM 登记的可能没存，现在用任务名找回 jobUuid 再抓。"},
+      {"tag":"新增","title":"报错抓取诊断","desc":"油猴菜单「诊断某条任务的报错抓取」会走一遍 detail/new → work/list → work/result/new，把每条记录数、workUuid、原始 block 打出来，用于精确定位哪一步没拿到报错。"}
+    ]
+  },
   "1.14.104": {
     "date": "2026-12-16",
     "summary": "报错明细只显示接口真实报错，不再拿列状态文字冒充；补抓字段对齐 qsb 原版。",
@@ -699,8 +707,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.104';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.104'; }
+      return v?String(v):'1.14.105';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.105'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -2019,7 +2027,9 @@ OWB_CHANGELOG_END */
       if(Date.now()-LAST_ERR_BACKFILL<ERR_BACKFILL_TTL){ if(cb) cb(); return; }
       LAST_ERR_BACKFILL=Date.now();
       var todo=(state.records||[]).filter(function(r){
-        if(!r || !r.auto || !inScope(r) || !r.jobUuid || r.errItemsSynced) return false;
+        /* ★不能要求必须有 jobUuid：老记录/从 DOM 登记的可能没存，用任务名也能找回（下面 findJobUuidByName） */
+        if(!r || !r.auto || !inScope(r) || r.errItemsSynced) return false;
+        if(!r.jobUuid && !r.taskName) return false;
         /* 没报错文本的 → 补报错；有报错但没结构化明细的 → 补明细（折叠卡片要用） */
         return !r.err || !(r.errItems && r.errItems.length);
       }).slice(0,10);
@@ -8237,6 +8247,56 @@ OWB_CHANGELOG_END */
       GM_registerMenuCommand('打开/关闭 运维日报工作台', function(){ togglePage(); });
       GM_registerMenuCommand('检查脚本更新', function(){ checkUpdate(true); });
       GM_registerMenuCommand('诊断更新检查（复制结果发我）', function(){ diagnoseUpdate(); });
+      GM_registerMenuCommand('诊断某条任务的报错抓取（发我结果）', function(){
+        var cands=(state.records||[]).filter(function(r){ return r && r.auto && inScope(r) && stResolved && !stResolved(r.status) && (r.jobUuid||r.taskName); });
+        if(!cands.length) cands=(state.records||[]).filter(function(r){ return r && r.auto && inScope(r) && (r.jobUuid||r.taskName); });
+        var r=cands[0];
+        if(!r){ toast('当前门户没有可诊断的自动记录'); return; }
+        var tok=(jobCtx()||{}).tok||'';
+        var org=(location.origin && location.origin!=='null')?location.origin:'https://dep.ai-indeed.com';
+        var H={'Content-Type':'application/json','auth_token':'Bearer '+tok};
+        var L=['记录 '+String(r.taskName||'')+' · 店铺 '+(r.taskShop||''),'jobUuid='+(r.jobUuid||'(无)')+' runDay='+(r.runDay||'')+' tabDay='+(r.tabDay||'')+' tok='+(tok?'有':'无')];
+        function post(path,body){
+          return pageFetch(org+path,{method:'POST',credentials:'include',headers:H,body:JSON.stringify(body)})
+            .then(function(x){ return x.json(); });
+        }
+        var days=[]; function add(d){ d=String(d||'').slice(0,10); if(d && days.indexOf(d)<0) days.push(d); }
+        add(r.tabDay); add(r.runDay); add(dayOf(r.createdAt)); add(dayOf(r.lastFailAt)); todayStr&&add(todayStr());
+        backDays(14).forEach(add);
+        L.push('查日期 '+days.join(','));
+        var chain=Promise.resolve();
+        days.slice(0,16).forEach(function(day){
+          chain=chain.then(function(){
+            return post('/frameWorkPortal/opt/qymall/1.0.0/job/record/detail/new',{pageNo:1,pageSize:30,jobUuid:r.jobUuid||'',dateTime:day})
+              .then(function(j){
+                var rs=((j&&j.bizData)||{}).records||[];
+                L.push('[detail '+day+'] code='+(j&&j.code)+' 记录='+rs.length+' 字段='+(rs[0]?Object.keys(rs[0]).slice(0,25).join(','):'-'));
+                if(rs[0]) L.push('  首条 '+JSON.stringify(rs[0]).slice(0,500));
+                var eos=[]; rs.forEach(function(x){ var e=String(x.exeOrderUuid||x.executeOrderUuid||''); if(e&&eos.indexOf(e)<0) eos.push(e); });
+                return eos.slice(0,2).reduce(function(p2,eo){
+                  return p2.then(function(){ return post('/frameWorkPortal/opt/qymall/1.0.0/job/record/work/list',{exeOrderUuid:eo}).then(function(j2){
+                    var ws=Array.isArray(j2&&j2.bizData)?j2.bizData:[];
+                    L.push('  [work/list '+eo.slice(0,8)+'] code='+(j2&&j2.code)+' work数='+ws.length);
+                    var wus=ws.slice(0,2).map(function(w){return String(w.workUuid||'');}).filter(Boolean);
+                    return wus.reduce(function(p3,wu){
+                      return p3.then(function(){ return post('/frameWorkPortal/opt/qymall/1.0.0/work/result/new',{isProcess:'N',status:0,pageNo:1,pageSize:500,workUuid:wu}).then(function(j3){
+                        var blocks=(((j3&&j3.bizData)||{}).output||{}).result||[];
+                        L.push('    [work/result '+wu.slice(0,8)+'] code='+(j3&&j3.code)+' blocks='+blocks.length);
+                        blocks.slice(0,3).forEach(function(b,i){ L.push('      block'+i+' '+JSON.stringify(b).slice(0,400)); });
+                      }); });
+                    },Promise.resolve());
+                  }); });
+                },Promise.resolve());
+              }).catch(function(e){ L.push('[detail '+day+'] 失败 '+(e&&e.message||e)); });
+          });
+        });
+        chain.then(function(){
+          var ta=document.createElement('textarea'); ta.value=L.join('\n');
+          ta.style.cssText='position:fixed;left:8px;top:8px;width:94vw;height:80vh;z-index:2147483647';
+          document.body.appendChild(ta); ta.focus(); ta.select();
+          toast('诊断结果已选中，复制发我');
+        });
+      });
       GM_registerMenuCommand('重新抓取报错原因（清缓存）', function(){
         try{ ERR_API_CACHE={}; ERR_ITEMS_CACHE={}; ERR_TRY={}; LAST_ERR_BACKFILL=0; }catch(e){}
         toast('正在按各自日期重新抓取报错原因/明细…');
