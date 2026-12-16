@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.102
+// @version      1.14.103
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -30,6 +30,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.103": {
+    "date": "2026-12-16",
+    "summary": "折叠明细卡片覆盖所有有报错的任务：没有结构化明细也能从报错文本解析，老记录会补抓。",
+    "items": [
+      {"tag":"修复","title":"所有任务都能展开明细","desc":"以前只有接口抓到结构化明细的记录才有折叠区。现在没明细的从报错文本（连接器：[X、Y]；失败原因：…）解析出连接器+原因；只有取数执行/入库状态文本的也能展开；结构化明细优先。"},
+      {"tag":"修复","title":"老记录补抓明细","desc":"补报错明细的范围扩到「有报错但没结构化明细」的记录，巡检时自动补上，抓到后打标避免重复请求。"}
+    ]
+  },
   "1.14.102": {
     "date": "2026-12-16",
     "summary": "一条任务多个店铺/多个连接器的报错改为折叠式明细卡片，按店铺分组列出每个连接器的具体报错。",
@@ -683,8 +691,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.102';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.102'; }
+      return v?String(v):'1.14.103';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.103'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -2003,7 +2011,9 @@ OWB_CHANGELOG_END */
       if(Date.now()-LAST_ERR_BACKFILL<ERR_BACKFILL_TTL){ if(cb) cb(); return; }
       LAST_ERR_BACKFILL=Date.now();
       var todo=(state.records||[]).filter(function(r){
-        return r && r.auto && !r.err && inScope(r) && (r.jobUuid || r.taskName);
+        if(!r || !r.auto || !inScope(r) || !r.jobUuid || r.errItemsSynced) return false;
+        /* 没报错文本的 → 补报错；有报错但没结构化明细的 → 补明细（折叠卡片要用） */
+        return !r.err || !(r.errItems && r.errItems.length);
       }).slice(0,10);
       if(!todo.length){ if(cb) cb(); return; }
       var chain=Promise.resolve(), changed=false;
@@ -2023,7 +2033,7 @@ OWB_CHANGELOG_END */
           return p.then(function(txt){
             if(txt && r.err!==txt){ r.err=txt; changed=true; }
             var its=errItemsFor(r.jobUuid,start);
-            if(its.length){ r.errItems=its; changed=true; }
+            if(its.length){ r.errItems=its; r.errItemsSynced=true; changed=true; }
           });
         });
       });
@@ -6753,8 +6763,34 @@ OWB_CHANGELOG_END */
 
   /* 报错明细折叠卡片：按店铺分组，每个店铺下列出「连接器 → 具体报错」。
      一条任务常含多个店铺 + 多个连接器，摊平在一行看不清也容易漏拉。 */
+  /* 兜底：没有结构化明细（errItems）时，从报错聚合字符串解析出「连接器 → 原因」。
+     老记录 / 报错来自 DOM/工单/手填的都可能没有 errItems，但只要有报错文本就该能展开看。 */
+  function parseErrItemsFromText(text, shopHint, appHint){
+    var out=[], s=String(text==null?'':text).trim();
+    if(!s) return out;
+    var shop=String(shopHint||'').trim()||'未标店铺';
+    /* 格式：连接器：[A、B]；失败原因：原因（日期）；连接器：[C]；失败原因：... */
+    var re=/(?:连接器|异常来源)\s*[:：]\s*[\[【]([^\]】]*)[\]】]\s*[；;]?\s*(?:失败原因|错误原因|异常原因)\s*[:：]\s*([^；;]+)/g;
+    var m, got=0;
+    while((m=re.exec(s))!==null && got<20){
+      var apps=String(m[1]||'').split(/[、,，]/).map(function(x){return x.trim();}).filter(Boolean);
+      var why=String(m[2]||'').trim();
+      if(!why) continue;
+      apps.forEach(function(app){ out.push({shop:shop, app:app||'连接器', why:why, code:'', day:''}); got++; });
+    }
+    if(!out.length){
+      /* 没有标准格式：整段作为一条原因，连接器用记录的失败列/分类 */
+      var why2=errReason(s)||s.replace(/^具体报错\s*[:：]/,'').trim();
+      if(why2) out.push({shop:shop, app:String(appHint||'连接器'), why:why2, code:'', day:''});
+    }
+    return out;
+  }
   function errItemsHtml(r){
-    var items=(r&&r.errItems)||[];
+    if(!r) return '';
+    /* 优先结构化明细；否则从报错文本解析；都没有就不显示 */
+    var txt=r.err||String(r.risk||'').replace(/具体报错[\s\S]*/,'').trim()||'';
+    var items=(r.errItems&&r.errItems.length)?r.errItems.slice():
+      (txt? parseErrItemsFromText(txt, r.taskShop||'', r.failCol||'') : []);
     if(!items.length) return '';
     var byShop={}, order=[];
     items.forEach(function(x){
