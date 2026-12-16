@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.101
+// @version      1.14.102
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -30,6 +30,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.102": {
+    "date": "2026-12-16",
+    "summary": "一条任务多个店铺/多个连接器的报错改为折叠式明细卡片，按店铺分组列出每个连接器的具体报错。",
+    "items": [
+      {"tag":"新增","title":"报错明细折叠卡片","desc":"从 work/result/new 的逐条明细拆出「店铺 × 连接器 → 具体报错」结构化列表存到记录(errItems)；登记卡片增加可折叠区，按店铺分组、每个店铺下按连接器列出具体报错和日期段，方便区分、也不容易漏拉。"},
+      {"tag":"兼容","title":"聚合报错保留","desc":"原来的报错聚合字符串(err)不变，日报/工时文本/钉钉表单仍用全文。"}
+    ]
+  },
   "1.14.101": {
     "date": "2026-12-16",
     "summary": "新增钉钉「工时登记」表单对接：门户一键生成时把当天工时文本存共享队列（按日期+租户追加不覆盖），钉钉表单页自动填入富文本框但不提交。",
@@ -675,8 +683,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.101';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.101'; }
+      return v?String(v):'1.14.102';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.102'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -1912,7 +1920,11 @@ OWB_CHANGELOG_END */
       var chain=Promise.resolve();
       apiRows.forEach(function(row){
         chain=chain.then(function(){
-          return jobErrDetail(row).then(function(txt){ if(txt) row.err=txt; });
+          return jobErrDetail(row).then(function(txt){
+            if(txt) row.err=txt;
+            var its=errItemsFor(row.jobUuid,row.start);
+            if(its.length) row.errItems=its;
+          });
         });
       });
       chain.then(function(){ wrap(); },function(){ wrap(); });
@@ -2008,7 +2020,11 @@ OWB_CHANGELOG_END */
           }
           var p=r.jobUuid?fetchErr(r.jobUuid)
                  :findJobUuidByName(r.taskName,days).then(function(jid){ if(jid) r.jobUuid=jid; return fetchErr(jid); });
-          return p.then(function(txt){ if(txt && r.err!==txt){ r.err=txt; changed=true; } });
+          return p.then(function(txt){
+            if(txt && r.err!==txt){ r.err=txt; changed=true; }
+            var its=errItemsFor(r.jobUuid,start);
+            if(its.length){ r.errItems=its; changed=true; }
+          });
         });
       });
       chain.then(function(){
@@ -2898,7 +2914,36 @@ OWB_CHANGELOG_END */
   /* ===== 运行详情 → 运行结果：拿按天/按连接器的具体报错 =====
      范围日期任务（例如业务日期 09-21~09-30）主表里只给失败数，
      真正的原因在 work/result/new 的逐条明细里：前面几天成功、后面几天失败也能取到。 */
-  var ERR_API_CACHE={}, ERR_API_TTL=5*60*1000;
+  var ERR_API_CACHE={}, ERR_API_TTL=5*60*1000, ERR_ITEMS_CACHE={};
+  function errItemsFor(jobUuid, start){
+    try{ return (ERR_ITEMS_CACHE[String(jobUuid||'')+'|'+String(start||'')]||[]).slice(0,40); }catch(e){ return []; }
+  }
+  /* ★把 work/result/new 的原始明细拆成「店铺 × 连接器 → 具体报错」结构化列表，
+     供登记卡片折叠展开看细节（err 聚合字符串仍保留给日报/工时/钉钉）。 */
+  function buildErrItems(list){
+    var out=[], seen={};
+    (list||[]).forEach(function(x){
+      var ec=String(x.errCode==null?'':x.errCode).trim();
+      var msg=String(x.errMessage==null?'':(x.errMessage||x.message||x.description||x.errMsg||'')).trim();
+      var dmsg=String(x.fileCollectionErrorMessage==null?'':x.fileCollectionErrorMessage).trim();
+      var dbm=String(x.dbMsg==null?'':x.dbMsg).trim();
+      var fc=x.fileCollectionStatus, db=x.dbStatus;
+      var bad=(ec && ec!=='0000' && ec!=='0') || !!msg || fc===3 || db===3;
+      if(!bad) return;
+      var why=msg||dmsg||(ec&&ec!=='0000'?('错误码 '+ec):'');
+      if(!why && String(db)==='3') why=(dbm && dbm!=='#无文件')?dbm:'数据入库失败';
+      if(!why) why='运行失败';
+      var shop=String(x.shopName||'').trim()||'未标店铺';
+      var app=String(x.appName||x.blockName||'').trim()||'连接器';
+      var d1=String(x.bsdateSt||'').slice(0,10), d2=String(x.bsdateEt||'').slice(0,10);
+      var day=(d1&&d2)?(d1===d2?d1:(d1+'~'+d2)):(d1||d2||'');
+      var item={shop:shop, app:app, why:why.slice(0,200), code:ec||'', day:day};
+      var k=shop+'|'+app+'|'+item.why+'|'+day;
+      if(seen[k]) return;
+      seen[k]=1; out.push(item);
+    });
+    return out;
+  }
   function buildErrFromDetails(list){
     var groups=[], idx={};
     (list||[]).forEach(function(x){
@@ -2977,6 +3022,8 @@ OWB_CHANGELOG_END */
                 .then(function(b2){
                   if(result) return;
                   var list=(((b2&&b2.output)||{}).result)||(b2&&b2.result)||[];
+                  var its=buildErrItems(list);
+                  if(its.length){ try{ ERR_ITEMS_CACHE[key]=(ERR_ITEMS_CACHE[key]||[]).concat(its); }catch(e){} }
                   var txt=buildErrFromDetails(list);
                   if(txt) result=txt;
                 }).catch(function(){});
@@ -4665,6 +4712,19 @@ OWB_CHANGELOG_END */
   .owb-hours-in{width:48px;padding:1px 3px;border:1px solid #e2e8f0;border-radius:4px;font-size:12px;color:#0f9d6e;font-weight:700;text-align:right;background:#fff}
   .owb-hours-in:focus{border-color:#0f9d6e;outline:none}
   .owb-content{font-size:12px;margin-bottom:5px}
+  .owb-ei{margin:6px 0;border:1px solid #e2e8f0;border-radius:6px;background:#fafcff;overflow:hidden}
+  .owb-ei>summary{cursor:pointer;padding:5px 8px;font-size:11px;color:#2563eb;list-style:none;user-select:none}
+  .owb-ei>summary::-webkit-details-marker{display:none}
+  .owb-ei>summary:before{content:'▸ ';color:#94a3b8}
+  .owb-ei[open]>summary:before{content:'▾ '}
+  .owb-ei-body{padding:6px 8px;border-top:1px solid #eef2f7;max-height:320px;overflow:auto}
+  .owb-ei-shop{margin-bottom:8px}
+  .owb-ei-shop>b{display:block;font-size:11.5px;color:#0f172a;margin-bottom:3px}
+  .owb-ei-n{font-weight:400;color:#94a3b8;font-size:10px}
+  .owb-ei-row{padding:4px 6px;margin:2px 0;background:#fff;border:1px solid #f1f5f9;border-radius:4px;font-size:11px}
+  .owb-ei-app{display:inline-block;background:#eef2ff;color:#4338ca;border-radius:3px;padding:0 5px;margin-right:6px;font-weight:600}
+  .owb-ei-day{color:#94a3b8;font-size:10px;margin-right:6px}
+  .owb-ei-why{color:#475569;margin-top:3px;line-height:1.5;word-break:break-all}
   .owb-risk{font-size:11px;color:#475569;background:#f8fafc;border-radius:6px;padding:5px 7px;line-height:1.6}
   .owb-err{font-size:11px;color:#b91c1c;background:#fef2f2;border:1px solid #fecaca;border-radius:6px;
     padding:5px 7px;line-height:1.65;margin-bottom:5px;word-break:break-word}
@@ -6409,6 +6469,7 @@ OWB_CHANGELOG_END */
           '<div class="owb-content">'+esc(contentText(r)||'（未填工作内容）')+'</div>'+
           ((r.auto && !r.err)?('<div class="owb-err miss">'+(r.ticket?'已关联工单「'+(r.ticket.length>18?r.ticket.slice(0,18)+'…':r.ticket)+'」，但工单里也没有「错误详情」· 点「编辑」可手填':'点「编辑」可手填失败原因，或点「诊断」把结果发我')+'</div>'):'')+
           (risk?'<div class="owb-risk">'+esc(risk)+'</div>':'')+
+          errItemsHtml(r)+
           (displayNote(r)?'<div class="owb-risk" style="background:#eef7f2;border-color:#cfeade;color:#0f7a59">'+esc(displayNote(r))+'</div>':'')+
           '<div class="owb-card-foot"><select class="owb-st owb-st-pick owb-st-'+esc(r.status)+'" data-st="'+esc(r.status)+'" title="点这里改处理状态（选项与日报一致）">'+statusOptions(r.status)+'</select>'+
           '<span class="owb-cat">'+esc(r.category)+'</span><span class="owb-ops">'+
@@ -6690,6 +6751,29 @@ OWB_CHANGELOG_END */
     if(rf) rf.onclick=function(){ doScrape(false); };
   }
 
+  /* 报错明细折叠卡片：按店铺分组，每个店铺下列出「连接器 → 具体报错」。
+     一条任务常含多个店铺 + 多个连接器，摊平在一行看不清也容易漏拉。 */
+  function errItemsHtml(r){
+    var items=(r&&r.errItems)||[];
+    if(!items.length) return '';
+    var byShop={}, order=[];
+    items.forEach(function(x){
+      var shop=String(x.shop||'未标店铺');
+      if(!byShop[shop]){ byShop[shop]=[]; order.push(shop); }
+      byShop[shop].push(x);
+    });
+    var body=order.map(function(shop){
+      var rows=byShop[shop].map(function(x){
+        var app=esc(String(x.app||'连接器'));
+        var why=esc(String(x.why||''));
+        var day=x.day?('<span class="owb-ei-day">'+esc(String(x.day))+'</span>'):'';
+        return '<div class="owb-ei-row"><span class="owb-ei-app">'+app+'</span>'+day+'<div class="owb-ei-why">'+why+'</div></div>';
+      }).join('');
+      return '<div class="owb-ei-shop"><b>📍 '+esc(shop)+' <span class="owb-ei-n">'+byShop[shop].length+' 条</span></b>'+rows+'</div>';
+    }).join('');
+    return '<details class="owb-ei"><summary>🔍 报错明细 '+items.length+' 条（'+order.length+' 个店铺）· 点开看每个店铺/连接器的具体报错</summary>'
+      +'<div class="owb-ei-body">'+body+'</div></details>';
+  }
   /* ============ 实时监测：失败自动登记 / 恢复自动结案 ============ */
   var MON_KEY='monitor_v1';
   state.monitor = storeGet(MON_KEY, null) || { on:true, interval:60, lastAt:0, lastRows:0, found:0, resolved:0, fails:[] };
@@ -6975,6 +7059,7 @@ OWB_CHANGELOG_END */
       }
       /* 拿到了更具体的失败原因 → 补进记录 */
       if(row.err && exist.err!==row.err){ exist.err=row.err; changed=true; }
+      if(row.errItems && row.errItems.length){ exist.errItems=row.errItems; changed=true; }
       if(changed){
         try{ storeSet(KEY_R,state.records); }catch(e){}
         state.monitor.fails=(state.monitor.fails||[]).slice(0,19);
@@ -7005,7 +7090,7 @@ OWB_CHANGELOG_END */
       hours:String(randHandleHours()), status:'处理中',
       category:(cols.indexOf('取数执行')>=0?'连接器异常':'平台异常'),
       risk:'取数执行：'+(row.ftxt||'-')+'；数据入库：'+(row.stxt||'-'),
-      err:row.err||'',
+      err:row.err||'', errItems:row.errItems||[],
       createdAt:now.getTime(),
       auto:true, taskKey:tk, taskName:row.name||'', taskShop:row.shop||'',
       jobUuid:row.jobUuid||'', planType:row.planType||'',
