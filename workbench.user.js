@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.95
+// @version      1.14.96
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.96": {
+    "date": "2026-12-16",
+    "summary": "工时页支持按日期给客户自定义当日总时长；当天报错任务随机分配，合计恰好等于总时长。",
+    "items": [
+      {"tag":"新增","title":"每日总时长自定义","desc":"工时文本页加「当日总时长 [ ]h 应用」：按当前客户+所选日期设置。设置后当天所有报错任务按随机权重分配工时，合计必然恰好等于这个总时长（0.1h 为单位）。"},
+      {"tag":"优化","title":"任务增减自动重分配","desc":"同一天报错任务新增/减少时自动重新随机分配（同一批任务结果稳定不抖动）；手填工时也计入总额，报错任务分剩余部分。未设置的日子仍按原规则（超 2 小时才压缩）。留空点应用可恢复默认。"}
+    ]
+  },
   "1.14.95": {
     "date": "2026-12-16",
     "summary": "结案时间显示具体日期；工作内容话术按任务状态不同。",
@@ -627,8 +635,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.95';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.95'; }
+      return v?String(v):'1.14.96';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.96'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -4932,7 +4940,12 @@ OWB_CHANGELOG_END */
         <div class="owb-wl">
           <div class="owb-toolbar">
             <div class="owb-seg"><button class="active" data-wl="detail">明细（每条 5 行）</button><button data-wl="summary">按客户汇总</button></div>
-            <div style="display:flex;align-items:center;gap:10px"><span class="owb-meta" id="owb-wl-meta"></span><button class="owb-mini pri" id="owb-copy-wl">复制全部</button></div>
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+              <span class="owb-meta" title="当天该客户的工时合计；报错任务按这个总时长随机分配，合计必然等于它">当日总时长</span>
+              <input id="owb-hourcap" type="number" min="0" step="0.1" placeholder="2" title="输入当天总时长(小时)，回车/点应用；留空恢复默认" style="width:60px;padding:3px 6px;border:1px solid #e2e8f0;border-radius:6px;font-size:12px">
+              <span class="owb-meta">h</span>
+              <button class="owb-mini" id="owb-hourcap-apply">应用</button>
+              <span class="owb-meta" id="owb-wl-meta"></span><button class="owb-mini pri" id="owb-copy-wl">复制全部</button></div>
           </div>
           <pre class="owb-code" id="owb-wl-text">登记工作后点「一键生成工时+日报」，这里按 5 行模板生成。</pre>
           <div class="owb-tip"><b>模板：</b>项目名称 / 工作类型 / 工作内容 用【】包裹，工时为纯数字，问题/风险为纯文本，多条换行连接。</div>
@@ -6448,10 +6461,23 @@ OWB_CHANGELOG_END */
     var total=rs.reduce(function(s,r){ return s+num(r.hours); },0);
     var st=recStats(rs);
     var top=custHourSummary().sort(function(a,b){ return b.hours-a.hours; })[0];
+    /* 自定义当日总时长输入框回显当前设置 */
+    try{
+      var hcEl=S('owb-hourcap');
+      if(hcEl){
+        var cCust=scopeTenant()||((dayScoped()[0]||{}).customer||'');
+        var cDay=viewDay()||todayStr();
+        var md=hourCapMap()[cCust+'|'+cDay];
+        hcEl.value=(md===undefined||md===null)?'':md;
+      }
+    }catch(e){}
     var capTxt='';
     if(top && top.hours>0){
-      capTxt=' · 单客户最高 '+fmtHours(top.hours)+'/'+DAY_CAP_HOURS+' 小时';
-      if(top.hours>DAY_CAP_HOURS+0.001) capTxt+='（'+top.name+' 手填已超）';
+      var wlDay=viewDay()||todayStr();
+      var topCap=dayCapOf(top.name, wlDay);
+      if(topCap===null) topCap=DAY_CAP_HOURS;
+      capTxt=' · 单客户最高 '+fmtHours(top.hours)+'/'+topCap+' 小时'+(dayCapOf(top.name,wlDay)!==null?'（自定义）':'');
+      if(top.hours>topCap+0.001) capTxt+='（'+top.name+' 手填已超）';
     }
     S('owb-wl-meta').textContent=(viewDay()||'全部日期')+' · '+rs.length+' 条 · 合计 '+fmtHours(total)+' 小时'
       +'（工单 '+st.tk+' / 运维 '+st.ops+'：'+taskTypeBreak(st)+'）'
@@ -6560,35 +6586,58 @@ OWB_CHANGELOG_END */
     return base;
   }
 
-  /* 每个客户当天合计不超过 2 小时：超了只压「自动登记」的记录，手填的优先保留。
-     只压当前门户的记录（各门户的额度互不占用） */
+  /* ===== 每日总时长：可按客户+日期自定义，报错任务按总时长随机分配 =====
+     - 自定义了当天总时长 → 当天所有自动记录（+手填）工时合计必须「恰好等于」该总时长；
+       任务数量变化时按记录集重新随机分配（同一集合结果稳定，不随每分钟巡检抖动）。
+     - 未自定义 → 沿用原规则：只有合计超过默认 2 小时才压缩。 */
+  var KEY_HC='hour_cap_v1';
+  function hourCapMap(){ try{ var m=storeGet(KEY_HC,{}); return (m&&typeof m==='object')?m:{}; }catch(e){ return {}; } }
+  function dayCapOf(customer, day){
+    var m=hourCapMap(), k=String(customer||'未命名')+'|'+String(day||'').slice(0,10);
+    if(m[k]===undefined || m[k]===null || m[k]==='') return null;
+    var v=num(m[k]); return v>0?v:0;
+  }
+  function setDayCap(customer, day, hours){
+    var m=hourCapMap(), k=String(customer||'未命名')+'|'+String(day||'').slice(0,10);
+    if(hours===null || hours===undefined || hours==='') delete m[k];
+    else m[k]=Math.max(0,num(hours));
+    try{ storeSet(KEY_HC,m); }catch(e){}
+  }
+  function h32(s){ s=String(s||''); var h=2166136261; for(var i=0;i<s.length;i++){ h^=s.charCodeAt(i); h=Math.imul(h,16777619)>>>0; } return h>>>0; }
+
   function capHoursByCustomer(){
     var g={}, order=[];
     scopedRecords().forEach(function(r){
+      var day=recDayOf(r)||dayOf(r.createdAt)||'';
       var c=r.customer||'未命名';
-      var k=c+'@'+ymdKey(r.createdAt);
-      if(!g[k]){ g[k]={name:c, manual:0, autos:[]}; order.push(k); }
-      /* 自动监测记录 + 同步登记来的工单记录都算「可压缩」，手填的才优先保留 */
-      if(r.auto || r.autoGen) g[k].autos.push(r);
-      else g[k].manual+=num(r.hours);
+      var k=c+'|'+day;
+      if(!g[k]){ g[k]={name:c, day:day, manual:0, autos:[]}; order.push(k); }
+      if(r.auto || r.autoGen) g[k].autos.push(r); else g[k].manual+=num(r.hours);
     });
     var changed=false, warn=[];
     order.forEach(function(k){
       var cell=g[k], n=cell.autos.length;
       if(!n) return;
-      var autoSum=0;
-      cell.autos.forEach(function(r){ autoSum+=num(r.hours); });
-      if(cell.manual+autoSum<=DAY_CAP_HOURS+1e-6) return;
-      /* 剩余额度，换成 0.1 小时为单位的整数份 */
-      var avail=Math.floor((DAY_CAP_HOURS-cell.manual)*10+1e-9);
-      if(avail<n){
-        /* 手填已经把额度占满：自动记录各留 1 份（0.1 小时），并提示手填超额 */
-        avail=n;
-        warn.push(cell.name);
+      var cap=dayCapOf(cell.name, cell.day);
+      var manualU=Math.round(cell.manual*10);
+      var targetU=(cap!==null)?Math.round(cap*10):Math.round(DAY_CAP_HOURS*10);
+      var avail=targetU-manualU;
+      if(cap===null){
+        /* 未自定义：合计没超默认上限就不动 */
+        var autoSum=0; cell.autos.forEach(function(r){ autoSum+=num(r.hours); });
+        if(manualU+Math.round(autoSum*10)<=targetU) return;
+        if(avail<n){ avail=n; warn.push(cell.name); }
+      }else{
+        if(avail<0){ avail=0; warn.push(cell.name); }
+        else if(avail<n) warn.push(cell.name);
+        else if(avail>0 && manualU>0 && manualU+avail>targetU) warn.push(cell.name);
       }
-      var weights=cell.autos.map(function(r){ return num(r.hours)*10; });
+      /* 权重由「记录集合 + 可分配份数」哈希得到：集合稳定时结果稳定，任务增减时自动重分配 */
+      var ids=cell.autos.map(function(r){ return String(r.id||''); }).join(',');
+      var weights=cell.autos.map(function(r){ return 1 + (h32(String(r.id||'')+'|'+avail+'|'+ids) % 9); });
+      var minUnit=(avail>=n)?1:0;
       var wsum=weights.reduce(function(a,b){ return a+b; },0)||1;
-      var alloc=shareUnits(weights.map(function(w){ return w/wsum*avail; }), avail, 1);
+      var alloc=shareUnits(weights.map(function(w){ return w/wsum*avail; }), avail, minUnit);
       cell.autos.forEach(function(r,i){
         var v=alloc[i]/10;
         if(num(r.hours)!==v){ r.hours=String(v); changed=true; }
@@ -7505,6 +7554,24 @@ OWB_CHANGELOG_END */
 
   /* ============ 事件绑定 ============ */
   function bind(){
+    /* 当日总时长自定义：设置后把当天该客户的报错任务按总时长随机分配 */
+    try{
+      var hcIn=S('owb-hourcap'), hcBtn=S('owb-hourcap-apply');
+      function applyHourCap(){
+        var rs0=dayScoped();
+        var cust=scopeTenant()||((rs0[0]||{}).customer||'');
+        var day=viewDay()||todayStr();
+        if(!cust){ toast('先进入门户或先登记一条记录，再设置当日总时长'); return; }
+        var v=hcIn.value.trim();
+        setDayCap(cust, day, v===''?null:v);
+        var cp=capHoursByCustomer();
+        try{ renderRecords(); renderWorklog(); }catch(e){}
+        if(v==='') toast('已恢复 '+day+' 默认上限 '+DAY_CAP_HOURS+' 小时');
+        else toast(day+' 总时长 '+v+' 小时，已随机分配到当天 '+scopedRecords().filter(function(r){return recDayOf(r)===day;}).length+' 条记录');
+      }
+      if(hcBtn) hcBtn.onclick=applyHourCap;
+      if(hcIn) hcIn.onkeydown=function(e){ if(e.key==='Enter'){ e.preventDefault(); applyHourCap(); } };
+    }catch(e){}
     /* 预览角标显示当前实际运行的脚本版本——一眼确认是否装到了最新版（排障用） */
     try{ var vb=S('owb-ver-badge'); if(vb) vb.textContent='实时预览 · v'+VER; }catch(e){}
     S('owb-fab').onclick=function(){ togglePage(); };
