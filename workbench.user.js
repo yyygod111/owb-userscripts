@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.91
+// @version      1.14.92
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,11 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.92": {
+    "date": "2026-12-16",
+    "summary": "关闭自动从日报恢复（避免与按页签登记重复），扫描到真实失败行时替换近似恢复记录。",
+    "items": [{"tag":"修复","title":"避免重复记录","desc":"之前从日报恢复的记录任务名被截断、没有 jobUuid，会被当成不同任务再登一条。现在不再自动恢复；巡检按日期页签登记真实失败行，并去掉同日同任务的近似恢复记录。"}]
+  },
   "1.14.91": {
     "date": "2026-12-16",
     "summary": "修复 12-14 的 8 条失败没登记：登记改为按天页签各自归属，不再被跨天旧记录吞掉。",
@@ -598,8 +603,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.91';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.91'; }
+      return v?String(v):'1.14.92';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.92'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -6086,8 +6091,7 @@ OWB_CHANGELOG_END */
   state.tkBase  = storeGet(KEY_TKB, '') || '';
   state.portal  = storeGet(KEY_P, null) || { tenant:'', operator:'', at:0 };
   try{ migrateTenants(); }catch(e){}
-  /* 恢复被旧版删掉的历史登记（从保存的日报重建；该天没记录时才会做） */
-  try{ restoreFromReport(); }catch(e){}
+  /* 注意：不再自动从日报恢复（名字被截断、无 jobUuid），靠巡检按日期页签登记真实失败行；菜单可手动恢复 */
   /* 老记录补上任务分类（按计划名识别，不覆盖用户手动改过的） */
   try{
     var ttChanged=false;
@@ -6795,8 +6799,17 @@ OWB_CHANGELOG_END */
               legacy.runDay=rd; legacy.tabDay=rd;
               try{ storeSet(KEY_R,state.records); }catch(e){}
             }
-            /* ③ 都没有 → 在当天登记新记录 */
-            else if(monRegister(row, d, arc)) added++;
+            /* ③ 都没有 → 去掉之前从日报恢复的近似记录（名字截断/无jobUuid），再登记正式记录 */
+            else{
+              for(var xi=state.records.length-1; xi>=0; xi--){
+                var xr=state.records[xi];
+                if(!xr || !xr.restored) continue;
+                if(String(xr.runDay||'').slice(0,10)!==rd) continue;
+                var xn=String(xr.taskName||'').replace(/…/g,''), rn=String(row.name||'');
+                if(xn && (rn===xn || rn.indexOf(xn)===0)){ state.records.splice(xi,1); }
+              }
+              if(monRegister(row, d, arc)) added++;
+            }
           }
         }
         return;
