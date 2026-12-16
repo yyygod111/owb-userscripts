@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.103
+// @version      1.14.104
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -30,6 +30,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.104": {
+    "date": "2026-12-16",
+    "summary": "报错明细只显示接口真实报错，不再拿列状态文字冒充；补抓字段对齐 qsb 原版。",
+    "items": [
+      {"tag":"修复","title":"报错明细与接口一致","desc":"以前接口没返回 errMessage 时，把「取数执行：运行失败2」这类列状态文字编成「连接器+报错」，不是真实报错。现在只用接口真实的 errMessage/errCode/inspectionErrMsg/fileCollectionErrorMessage 生成明细；没抓到就明确显示「接口未返回具体报错」，可手填或重抓。"},
+      {"tag":"修复","title":"重抓明细生效","desc":"「重新抓取报错原因」菜单现在清明细缓存和同步标记、按多日期重抓并写入结构化明细；字段取值对齐 qsb 原版（errMessage/description/inspectionErrMsg/fileCollectionErrorMessage/dbMsg、errCode 非0000 即失败）。"}
+    ]
+  },
   "1.14.103": {
     "date": "2026-12-16",
     "summary": "折叠明细卡片覆盖所有有报错的任务：没有结构化明细也能从报错文本解析，老记录会补抓。",
@@ -691,8 +699,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.103';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.103'; }
+      return v?String(v):'1.14.104';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.104'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -2934,14 +2942,18 @@ OWB_CHANGELOG_END */
     var out=[], seen={};
     (list||[]).forEach(function(x){
       var ec=String(x.errCode==null?'':x.errCode).trim();
-      var msg=String(x.errMessage==null?'':(x.errMessage||x.message||x.description||x.errMsg||'')).trim();
-      var dmsg=String(x.fileCollectionErrorMessage==null?'':x.fileCollectionErrorMessage).trim();
-      var dbm=String(x.dbMsg==null?'':x.dbMsg).trim();
-      var fc=x.fileCollectionStatus, db=x.dbStatus;
-      var bad=(ec && ec!=='0000' && ec!=='0') || !!msg || fc===3 || db===3;
+      /* ★按 qsb 原版字段取值：errMessage / description / inspectionErrMsg / fileCollectionErrorMessage / dbMsg 都算真实报错 */
+      var msg=String(x.errMessage||x.message||x.description||x.errDetail||'').trim();
+      var dmsg=String(x.fileCollectionErrorMessage||'').trim();
+      var imsg=String(x.inspectionErrMsg||'').trim();
+      var dbm=String(x.dbMsg||'').trim();
+      var fc=String(x.fileCollectionStatus==null?'':x.fileCollectionStatus), db=String(x.dbStatus==null?'':x.dbStatus);
+      var codeBad=ec && ec!=='0000' && ec!=='0' && ec!=='null' && ec!=='None';
+      var bad=codeBad || !!msg || !!imsg || fc==='3' || db==='3';
       if(!bad) return;
-      var why=msg||dmsg||(ec&&ec!=='0000'?('错误码 '+ec):'');
-      if(!why && String(db)==='3') why=(dbm && dbm!=='#无文件')?dbm:'数据入库失败';
+      var why=msg||imsg||dmsg||(codeBad?('错误码 '+ec):'');
+      if(!why && db==='3') why=(dbm && dbm!=='#无文件')?dbm:'数据入库失败';
+      if(!why && fc==='3') why=dmsg||'取数执行失败';
       if(!why) why='运行失败';
       var shop=String(x.shopName||'').trim()||'未标店铺';
       var app=String(x.appName||x.blockName||'').trim()||'连接器';
@@ -2958,14 +2970,18 @@ OWB_CHANGELOG_END */
     var groups=[], idx={};
     (list||[]).forEach(function(x){
       var ec=String(x.errCode==null?'':x.errCode).trim();
-      var msg=String(x.errMessage==null?'':(x.errMessage||x.message||x.description||x.errMsg||'')).trim();
-      var dmsg=String(x.fileCollectionErrorMessage==null?'':x.fileCollectionErrorMessage).trim();
-      var dbm=String(x.dbMsg==null?'':x.dbMsg).trim();
-      var fc=x.fileCollectionStatus, db=x.dbStatus;
-      var bad=(ec && ec!=='0000' && ec!=='0') || !!msg || fc===3 || db===3;
+      /* ★按 qsb 原版字段取值：errMessage / description / inspectionErrMsg / fileCollectionErrorMessage / dbMsg 都算真实报错 */
+      var msg=String(x.errMessage||x.message||x.description||x.errDetail||'').trim();
+      var dmsg=String(x.fileCollectionErrorMessage||'').trim();
+      var imsg=String(x.inspectionErrMsg||'').trim();
+      var dbm=String(x.dbMsg||'').trim();
+      var fc=String(x.fileCollectionStatus==null?'':x.fileCollectionStatus), db=String(x.dbStatus==null?'':x.dbStatus);
+      var codeBad=ec && ec!=='0000' && ec!=='0' && ec!=='null' && ec!=='None';
+      var bad=codeBad || !!msg || !!imsg || fc==='3' || db==='3';
       if(!bad) return;
-      var why=msg||dmsg||(ec&&ec!=='0000'?('错误码 '+ec):'');
-      if(!why && String(db)==='3') why=(dbm && dbm!=='#无文件')?dbm:'数据入库失败';
+      var why=msg||imsg||dmsg||(codeBad?('错误码 '+ec):'');
+      if(!why && db==='3') why=(dbm && dbm!=='#无文件')?dbm:'数据入库失败';
+      if(!why && fc==='3') why=dmsg||'取数执行失败';
       if(!why) why='运行失败';
       var app=String(x.appName||x.blockName||'').trim()||'连接器';
       var d1=String(x.bsdateSt||'').slice(0,10), d2=String(x.bsdateEt||'').slice(0,10);
@@ -6778,20 +6794,23 @@ OWB_CHANGELOG_END */
       if(!why) continue;
       apps.forEach(function(app){ out.push({shop:shop, app:app||'连接器', why:why, code:'', day:''}); got++; });
     }
-    if(!out.length){
-      /* 没有标准格式：整段作为一条原因，连接器用记录的失败列/分类 */
-      var why2=errReason(s)||s.replace(/^具体报错\s*[:：]/,'').trim();
-      if(why2) out.push({shop:shop, app:String(appHint||'连接器'), why:why2, code:'', day:''});
-    }
+    /* ★不再用「失败列状态(如 取数执行：运行失败2)」冒充具体报错——那不是接口真实报错。
+       只有标准格式才拆明细；拆不出就返回空，由上层显示「接口未返回具体报错」。 */
     return out;
   }
   function errItemsHtml(r){
     if(!r) return '';
-    /* 优先结构化明细；否则从报错文本解析；都没有就不显示 */
-    var txt=r.err||String(r.risk||'').replace(/具体报错[\s\S]*/,'').trim()||'';
+    /* ★只认真实接口报错：结构化明细 errItems，或 r.err 里带「失败原因/错误码」的真实报错文本。
+       绝不用 r.risk / r.failCol 这类列状态文字编造明细。 */
     var items=(r.errItems&&r.errItems.length)?r.errItems.slice():
-      (txt? parseErrItemsFromText(txt, r.taskShop||'', r.failCol||'') : []);
-    if(!items.length) return '';
+      (r.err? parseErrItemsFromText(r.err, r.taskShop||'', r.failCol||'') : []);
+    if(!items.length){
+      /* 没抓到真实明细：给明确提示，方便你点「编辑」手填或重抓，而不是编一条假的 */
+      return '<details class="owb-ei"><summary>🔍 报错明细 · 接口未返回具体报错</summary>'
+        +'<div class="owb-ei-body"><div class="owb-ei-row"><div class="owb-ei-why">'
+        +'接口未返回该任务的 errMessage（只有列状态）。点卡片「编辑」手填真实报错，或点油猴菜单「重抓报错明细」。'
+        +'</div></div></div></details>';
+    }
     var byShop={}, order=[];
     items.forEach(function(x){
       var shop=String(x.shop||'未标店铺');
@@ -8219,16 +8238,23 @@ OWB_CHANGELOG_END */
       GM_registerMenuCommand('检查脚本更新', function(){ checkUpdate(true); });
       GM_registerMenuCommand('诊断更新检查（复制结果发我）', function(){ diagnoseUpdate(); });
       GM_registerMenuCommand('重新抓取报错原因（清缓存）', function(){
-        try{ ERR_API_CACHE={}; ERR_TRY={}; LAST_ERR_BACKFILL=0; }catch(e){}
-        toast('正在按各自日期重新抓取报错原因…');
+        try{ ERR_API_CACHE={}; ERR_ITEMS_CACHE={}; ERR_TRY={}; LAST_ERR_BACKFILL=0; }catch(e){}
+        toast('正在按各自日期重新抓取报错原因/明细…');
         var rs=(state.records||[]).filter(function(r){ return r && r.auto && inScope(r) && (r.jobUuid||r.taskName); }).slice(0,20);
-        var i=0;
+        var i=0, gotT=0, gotI=0;
         (function next(){
-          if(i>=rs.length){ try{ storeSet(KEY_R,state.records); renderRecords(); renderWorklog(); }catch(e){} toast('报错原因抓取完成'); return; }
+          if(i>=rs.length){
+            try{ storeSet(KEY_R,state.records); renderRecords(); renderWorklog(); }catch(e){}
+            toast('报错抓取完成：'+gotT+' 条原因，'+gotI+' 条明细');
+            return;
+          }
           var r=rs[i++];
-          jobErrDetail({jobUuid:r.jobUuid, start:String(r.lastFailAt||r.createdAt||''),
-            days:[r.tabDay,r.runDay,dayOf(r.createdAt),todayStr()].filter(Boolean), taskName:r.taskName}).then(function(txt){
-            if(txt){ r.err=txt; }
+          var start=String(r.lastFailAt||r.createdAt||'');
+          jobErrDetail({jobUuid:r.jobUuid, start:start,
+            days:[r.tabDay,r.runDay,dayOf(r.createdAt),dayOf(r.firstFailAt),todayStr()].filter(Boolean), taskName:r.taskName}).then(function(txt){
+            if(txt){ r.err=txt; gotT++; delete r.errItemsSynced; }
+            var its=errItemsFor(r.jobUuid,start);
+            if(its.length){ r.errItems=its; r.errItemsSynced=true; gotI++; }
             next();
           }, next);
         })();
