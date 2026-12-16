@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.99
+// @version      1.14.100
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.100": {
+    "date": "2026-12-16",
+    "summary": "随机分配绝不出现0小时；卡片工时可直接手动调整，手改的那条锁定，其余自动重分配且合计仍=当天总时长。",
+    "items": [
+      {"tag":"修复","title":"不再出现0小时","desc":"以前人工记录被固定、随机分配可能出现0.0h。现在当天所有记录（人工/自动）都参与随机分配，每条至少0.1小时，合计恰好等于当天总时长。"},
+      {"tag":"新增","title":"工时手动调整","desc":"卡片上的工时数字可直接点开输入；你手动改的那条会锁定（标「·手填」），其余记录自动重新分配，合计仍等于当天总时长。编辑弹窗里改工时同样会锁定。"}
+    ]
+  },
   "1.14.99": {
     "date": "2026-12-16",
     "summary": "工时合计始终等于当日总时长（默认 2 小时也生效）：单条 0.3h 的也会按 2h 分配。",
@@ -657,8 +665,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.99';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.99'; }
+      return v?String(v):'1.14.100';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.100'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -4534,6 +4542,8 @@ OWB_CHANGELOG_END */
   .owb-tt.owb-tt-回溯任务{background:#fff7ed;color:#c2410c}
   .owb-hours{margin-left:auto;font-size:11px;color:#64748b;font-weight:600}
   .owb-hours b{color:#0f9d6e;font-size:12.5px}
+  .owb-hours-in{width:48px;padding:1px 3px;border:1px solid #e2e8f0;border-radius:4px;font-size:12px;color:#0f9d6e;font-weight:700;text-align:right;background:#fff}
+  .owb-hours-in:focus{border-color:#0f9d6e;outline:none}
   .owb-content{font-size:12px;margin-bottom:5px}
   .owb-risk{font-size:11px;color:#475569;background:#f8fafc;border-radius:6px;padding:5px 7px;line-height:1.6}
   .owb-err{font-size:11px;color:#b91c1c;background:#fef2f2;border:1px solid #fecaca;border-radius:6px;
@@ -6273,7 +6283,9 @@ OWB_CHANGELOG_END */
           (isTk
             ? (r.ticketStatus?'<span class="owb-badge" style="background:#eef2ff;color:#4338ca">'+esc(r.ticketStatus)+'</span>':'')
             : (r.ticket?'<span class="owb-badge" style="background:#eef2ff;color:#4338ca" title="'+esc(r.ticket)+'">工单'+(r.ticketStatus?(' · '+esc(r.ticketStatus)):'')+'</span>':''))+
-          '<span class="owb-hours">工时 <b>'+fmtHours(r.hours)+'</b> h</span></div>'+
+          '<span class="owb-hours" title="点工时数字手动调整；你改的这条会锁定，其余任务自动重新分配，合计仍等于当天总时长">工时 '+
+            '<input class="owb-hours-in" type="number" min="0.1" step="0.1" value="'+fmtHours(r.hours)+'" data-id="'+esc(r.id||'')+'" title="手动调整工时(小时)"> h'+
+            (r.hoursManual?'<b style="font-size:10px;color:#b45309">·手填</b>':'')+'</span></div>'+
           '<div class="owb-content">'+esc(contentText(r)||'（未填工作内容）')+'</div>'+
           ((r.auto && !r.err)?('<div class="owb-err miss">'+(r.ticket?'已关联工单「'+(r.ticket.length>18?r.ticket.slice(0,18)+'…':r.ticket)+'」，但工单里也没有「错误详情」· 点「编辑」可手填':'点「编辑」可手填失败原因，或点「诊断」把结果发我')+'</div>'):'')+
           (risk?'<div class="owb-risk">'+esc(risk)+'</div>':'')+
@@ -6643,28 +6655,38 @@ OWB_CHANGELOG_END */
       var day=recDayOf(r)||dayOf(r.createdAt)||'';
       var c=r.customer||'未命名';
       var k=c+'|'+day;
-      if(!g[k]){ g[k]={name:c, day:day, manual:0, autos:[]}; order.push(k); }
-      if(r.auto || r.autoGen) g[k].autos.push(r); else g[k].manual+=num(r.hours);
+      if(!g[k]){ g[k]={name:c, day:day, recs:[]}; order.push(k); }
+      g[k].recs.push(r);
     });
     var changed=false, warn=[];
     order.forEach(function(k){
-      var cell=g[k], n=cell.autos.length;
-      if(!n) return;
-      /* ★不管有没有自定义，当天的总时长就是目标值（自定义优先，否则默认 DAY_CAP_HOURS）：
-         当天所有自动报错任务的工时合计必须「恰好等于」它。 */
+      var cell=g[k], recs=cell.recs;
+      if(!recs.length) return;
       var cap=dayCapOf(cell.name, cell.day);
-      var manualU=Math.round(cell.manual*10);
       var targetU=(cap!==null)?Math.round(cap*10):Math.round(DAY_CAP_HOURS*10);
-      var avail=targetU-manualU;
-      if(avail<0){ avail=0; warn.push(cell.name); }
-      else if(avail<n) warn.push(cell.name);
-      /* 权重由「记录集合 + 可分配份数」哈希得到：集合稳定时结果稳定，任务增减时自动重分配 */
-      var ids=cell.autos.map(function(r){ return String(r.id||''); }).join(',');
-      var weights=cell.autos.map(function(r){ return 1 + (h32(String(r.id||'')+'|'+avail+'|'+ids) % 9); });
-      var minUnit=(avail>=n)?1:0;
+      /* ★所有当天记录都参与分配（人工/自动一视同仁），绝不出现 0 小时。
+         手动锁定（hoursManual）的记录保留用户填的值，其余分剩下的，合计仍=总时长。 */
+      var fixed=[], flex=[], fixedU=0;
+      recs.forEach(function(r){
+        if(r.hoursManual){
+          var fu=Math.max(1,Math.round(num(r.hours)*10));   /* 手动也至少 0.1h，不允许 0 */
+          if(num(r.hours)!==fu/10){ r.hours=String(fu/10); changed=true; }
+          fixed.push(r); fixedU+=fu;
+        }else flex.push(r);
+      });
+      if(!flex.length){
+        /* 全被手动锁定：只做校验提示，不强行覆盖用户填的值 */
+        var tot=fixedU;
+        if(tot!==targetU) warn.push(cell.name);
+        return;
+      }
+      var avail=targetU-fixedU;
+      if(avail<flex.length){ avail=flex.length; warn.push(cell.name); } /* 每条至少 1 份(0.1h) */
+      var ids=flex.map(function(r){ return String(r.id||''); }).join(',');
+      var weights=flex.map(function(r){ return 1 + (h32(String(r.id||'')+'|'+avail+'|'+ids) % 9); });
       var wsum=weights.reduce(function(a,b){ return a+b; },0)||1;
-      var alloc=shareUnits(weights.map(function(w){ return w/wsum*avail; }), avail, minUnit);
-      cell.autos.forEach(function(r,i){
+      var alloc=shareUnits(weights.map(function(w){ return w/wsum*avail; }), avail, 1);
+      flex.forEach(function(r,i){
         var v=alloc[i]/10;
         if(num(r.hours)!==v){ r.hours=String(v); changed=true; }
       });
@@ -7755,7 +7777,7 @@ OWB_CHANGELOG_END */
       var cp0=capHoursByCustomer();
       S('o-content').value=''; S('o-hours').value=''; S('o-risk').value='';
       renderRecords(); renderWorklog(); S('owb-form').classList.remove('show'); state.recFilter=''; scrollRegTop();
-      toast('已登记：'+rec.customer+(cp0.changed?'（已按客户 2 小时上限重算工时）':''));
+      toast('已登记：'+rec.customer+(cp0.changed?'（已按当天总时长分配工时）':''));
     };
     /* 分类按钮：真的按条件筛选登记列表；再点一次同一个分类＝回到「全部」 */
     var sl=S('owb-open-stat');
@@ -7784,6 +7806,20 @@ OWB_CHANGELOG_END */
     };
     /* 状态徽标下拉直接改状态：选项与日报一致（处理中/待处理/待客户反馈/已处理/已完成/未开始/阻塞暂停） */
     S('owb-list').onchange=function(e){
+      /* 卡片工时手动调整：锁定该条(至少0.1h)，其余当天记录自动重分配，合计仍=当天总时长 */
+      var hin=e.target && e.target.closest ? e.target.closest('input.owb-hours-in') : null;
+      if(hin){
+        var card=hin.closest('.owb-card');
+        var hr=state.records.filter(function(x){return x.id===(card&&card.dataset.id);})[0];
+        if(!hr) return;
+        var v=Math.max(0.1,num(hin.value));
+        hr.hours=String(Math.round(v*10)/10); hr.hoursManual=true;
+        try{ capHoursByCustomer(); }catch(e){}
+        try{ storeSet(KEY_R,state.records); }catch(e){}
+        try{ renderRecords(); renderWorklog(); }catch(e){}
+        toast('工时已调整为 '+fmtHours(hr.hours)+' h（已锁定），其余任务自动重分配，当日合计仍等于总时长');
+        return;
+      }
       var sel=e.target && e.target.closest ? e.target.closest('select.owb-st-pick') : null; if(!sel) return;
       var card=sel.closest('.owb-card'); if(!card) return;
       var rec=state.records.filter(function(x){return x.id===card.dataset.id;})[0]; if(!rec) return;
@@ -7800,8 +7836,9 @@ OWB_CHANGELOG_END */
     S('owb-edit-form').onsubmit=function(e){
       e.preventDefault(); var id=state.editId; if(!id) return;
       var rec=state.records.filter(function(x){return x.id===id;})[0]; if(!rec) return;
-      var oldCust=rec.customer||'';
+      var oldCust=rec.customer||'', oldHours=String(rec.hours||'');
       ['customer','worktype','content','hours','status','category','risk','err'].forEach(function(k){ rec[k]=S('e-'+k).value; });
+      if(String(rec.hours||'')!==oldHours && num(rec.hours)>0) rec.hoursManual=true;   /* 手动改过工时 → 锁定，其余重分配 */
       rec.edited=true;
       if(!stResolved(rec.status)) delete rec.histDoneSeen;
       var ttv=S('e-taskType').value; rec.taskType=ttv; rec.taskTypeManual=(ttv!==detectTaskType(rec));
@@ -7811,7 +7848,7 @@ OWB_CHANGELOG_END */
       storeSet(KEY_R,state.records);
       var cp1=capHoursByCustomer();
       closeEdit(); renderRecords(); renderWorklog();
-      toast('已保存'+(cp1.changed?'（已按客户 2 小时上限重算工时）':''));
+      toast('已保存'+(cp1.changed?'（其余任务已按当天总时长重算）':''));
     };
 
     // 复制
