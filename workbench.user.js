@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.98
+// @version      1.14.99
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.99": {
+    "date": "2026-12-16",
+    "summary": "工时合计始终等于当日总时长（默认 2 小时也生效）：单条 0.3h 的也会按 2h 分配。",
+    "items": [
+      {"tag":"修复","title":"默认 2 小时也照样分配","desc":"以前只有输入框设过值才按总时长分配，输入框显示灰色 2 只是占位符；点应用时留空会被当成「清除自定义」退回「超 2 小时才压」，所以单条还是 0.3h。现在每天上限默认就是 2 小时：当天所有报错任务合计恰好等于 2 小时（例如 1 条就是 2.0h，2 条随机分成合计 2.0h），自定义则按自定义值。"},
+      {"tag":"优化","title":"应用按钮提示","desc":"点「应用」会提示当日总时长与已分配的记录条数；留空点应用=恢复默认 2 小时并按 2 小时重新分配。"}
+    ]
+  },
   "1.14.98": {
     "date": "2026-12-16",
     "summary": "修复设置当日总时长后工时合计不等于总时长：按当天所有客户名+__any__ 兜底写入并重新分配。",
@@ -649,8 +657,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.98';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.98'; }
+      return v?String(v):'1.14.99';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.99'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -6642,20 +6650,14 @@ OWB_CHANGELOG_END */
     order.forEach(function(k){
       var cell=g[k], n=cell.autos.length;
       if(!n) return;
+      /* ★不管有没有自定义，当天的总时长就是目标值（自定义优先，否则默认 DAY_CAP_HOURS）：
+         当天所有自动报错任务的工时合计必须「恰好等于」它。 */
       var cap=dayCapOf(cell.name, cell.day);
       var manualU=Math.round(cell.manual*10);
       var targetU=(cap!==null)?Math.round(cap*10):Math.round(DAY_CAP_HOURS*10);
       var avail=targetU-manualU;
-      if(cap===null){
-        /* 未自定义：合计没超默认上限就不动 */
-        var autoSum=0; cell.autos.forEach(function(r){ autoSum+=num(r.hours); });
-        if(manualU+Math.round(autoSum*10)<=targetU) return;
-        if(avail<n){ avail=n; warn.push(cell.name); }
-      }else{
-        if(avail<0){ avail=0; warn.push(cell.name); }
-        else if(avail<n) warn.push(cell.name);
-        else if(avail>0 && manualU>0 && manualU+avail>targetU) warn.push(cell.name);
-      }
+      if(avail<0){ avail=0; warn.push(cell.name); }
+      else if(avail<n) warn.push(cell.name);
       /* 权重由「记录集合 + 可分配份数」哈希得到：集合稳定时结果稳定，任务增减时自动重分配 */
       var ids=cell.autos.map(function(r){ return String(r.id||''); }).join(',');
       var weights=cell.autos.map(function(r){ return 1 + (h32(String(r.id||'')+'|'+avail+'|'+ids) % 9); });
@@ -7596,8 +7598,8 @@ OWB_CHANGELOG_END */
         setDayCap('__any__', day, v===''?null:v);
         var cp=capHoursByCustomer();
         try{ renderRecords(); renderWorklog(); }catch(e){}
-        if(v==='') toast('已恢复 '+day+' 默认上限 '+DAY_CAP_HOURS+' 小时');
-        else toast(day+' 总时长 '+v+' 小时，已随机分配到当天 '+scopedRecords().filter(function(r){return recDayOf(r)===day;}).length+' 条记录');
+        var shown=(v===''?String(DAY_CAP_HOURS):v);
+        toast(day+' 总时长 '+shown+' 小时，已随机分配到当天 '+scopedRecords().filter(function(r){return recDayOf(r)===day;}).length+' 条记录'+(v===''?'（恢复默认）':''));
       }
       if(hcBtn) hcBtn.onclick=applyHourCap;
       if(hcIn) hcIn.onkeydown=function(e){ if(e.key==='Enter'){ e.preventDefault(); applyHourCap(); } };
