@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.96
+// @version      1.14.97
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,13 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.97": {
+    "date": "2026-12-16",
+    "summary": "「当日总时长」控件移到「今日登记」页头部（工时/日报都从这边一键生成）。",
+    "items": [
+      {"tag":"调整","title":"当日总时长挪到今日登记","desc":"「当日总时长 [ ]h 应用」从工时文本页移到今日登记页头部「+ 新增」旁边，按当前客户和所选日期设置，报错任务随机分配合计等于总时长。"}
+    ]
+  },
   "1.14.96": {
     "date": "2026-12-16",
     "summary": "工时页支持按日期给客户自定义当日总时长；当天报错任务随机分配，合计恰好等于总时长。",
@@ -635,8 +642,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.96';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.96'; }
+      return v?String(v):'1.14.97';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.97'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -4845,7 +4852,14 @@ OWB_CHANGELOG_END */
       <!-- 登记 Tab -->
       <div class="owb-panel-r active" id="owb-p-reg">
         <div class="owb-reg" style="width:calc(50% - 6px)">
-          <div class="owb-sec-h"><div><b id="owb-reg-title">今日工作登记</b><br><span id="owb-reg-sub">每条同时供工时和日报使用</span></div><button class="owb-mini pri" id="owb-toggle-form">+ 新增</button></div>
+          <div class="owb-sec-h"><div><b id="owb-reg-title">今日工作登记</b><br><span id="owb-reg-sub">每条同时供工时和日报使用</span></div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span class="owb-meta" title="当天该客户的工时合计；报错任务按这个总时长随机分配，合计必然等于它">当日总时长</span>
+              <input id="owb-hourcap" type="number" min="0" step="0.1" placeholder="2" title="输入当天总时长(小时)，回车/点应用；留空恢复默认" style="width:56px;padding:3px 6px;border:1px solid #e2e8f0;border-radius:6px;font-size:12px">
+              <span class="owb-meta">h</span>
+              <button class="owb-mini" id="owb-hourcap-apply">应用</button>
+              <button class="owb-mini pri" id="owb-toggle-form">+ 新增</button>
+            </div></div>
           <div class="owb-daywrap">
           <div class="owb-daybar" id="owb-daybar">
             <button class="owb-daynav" id="owb-day-prev" title="前一天">‹</button>
@@ -4940,12 +4954,7 @@ OWB_CHANGELOG_END */
         <div class="owb-wl">
           <div class="owb-toolbar">
             <div class="owb-seg"><button class="active" data-wl="detail">明细（每条 5 行）</button><button data-wl="summary">按客户汇总</button></div>
-            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-              <span class="owb-meta" title="当天该客户的工时合计；报错任务按这个总时长随机分配，合计必然等于它">当日总时长</span>
-              <input id="owb-hourcap" type="number" min="0" step="0.1" placeholder="2" title="输入当天总时长(小时)，回车/点应用；留空恢复默认" style="width:60px;padding:3px 6px;border:1px solid #e2e8f0;border-radius:6px;font-size:12px">
-              <span class="owb-meta">h</span>
-              <button class="owb-mini" id="owb-hourcap-apply">应用</button>
-              <span class="owb-meta" id="owb-wl-meta"></span><button class="owb-mini pri" id="owb-copy-wl">复制全部</button></div>
+            <div style="display:flex;align-items:center;gap:10px"><span class="owb-meta" id="owb-wl-meta"></span><button class="owb-mini pri" id="owb-copy-wl">复制全部</button></div>
           </div>
           <pre class="owb-code" id="owb-wl-text">登记工作后点「一键生成工时+日报」，这里按 5 行模板生成。</pre>
           <div class="owb-tip"><b>模板：</b>项目名称 / 工作类型 / 工作内容 用【】包裹，工时为纯数字，问题/风险为纯文本，多条换行连接。</div>
@@ -6454,6 +6463,16 @@ OWB_CHANGELOG_END */
              '工作内容：【'+(tt&&tt!=='日常任务'?('['+tt+'] '):'')+(contentText(r)||'')+'】\n工时：'+fmtHours(r.hours)+'\n问题/风险：'+rk;
     }).join('\n');
   }
+  function syncHourCapInput(){
+    try{
+      var hcEl=S('owb-hourcap');
+      if(!hcEl) return;
+      var cCust=scopeTenant()||((dayScoped()[0]||{}).customer||'');
+      var cDay=viewDay()||todayStr();
+      var md=hourCapMap()[cCust+'|'+cDay];
+      hcEl.value=(md===undefined||md===null)?'':md;
+    }catch(e){}
+  }
   function renderWorklog(){
     var rs=dayScoped();
     var txt=buildWorklog(state.wlMode);
@@ -6461,16 +6480,8 @@ OWB_CHANGELOG_END */
     var total=rs.reduce(function(s,r){ return s+num(r.hours); },0);
     var st=recStats(rs);
     var top=custHourSummary().sort(function(a,b){ return b.hours-a.hours; })[0];
-    /* 自定义当日总时长输入框回显当前设置 */
-    try{
-      var hcEl=S('owb-hourcap');
-      if(hcEl){
-        var cCust=scopeTenant()||((dayScoped()[0]||{}).customer||'');
-        var cDay=viewDay()||todayStr();
-        var md=hourCapMap()[cCust+'|'+cDay];
-        hcEl.value=(md===undefined||md===null)?'':md;
-      }
-    }catch(e){}
+    /* 自定义当日总时长输入框回显当前设置（输入框在「今日登记」页） */
+    try{ syncHourCapInput(); }catch(e){}
     var capTxt='';
     if(top && top.hours>0){
       var wlDay=viewDay()||todayStr();
