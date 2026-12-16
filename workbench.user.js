@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.89
+// @version      1.14.90
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.90": {
+    "date": "2026-12-16",
+    "summary": "不再删除已解决的历史记录（12-14 那批消失的根因），并从保存的日报把被删的历史登记恢复回来。",
+    "items": [
+      {"tag":"修复","title":"记录解决了也保留","desc":"以前同步工单时会把早于今天、已解决的自动记录先标记一次，下次同步直接删除——12-14 已处理的那批就是这样不见的。现已彻底停用删除，所有历史记录一直保留。"},
+      {"tag":"修复","title":"从日报恢复12-14历史登记","desc":"从保存的 12-14 日报（处理记录）重建被删的登记记录（任务名/店铺/报错/已处理或处理中状态/归档日12-14），该天已有记录则不重复恢复；也可用油猴菜单「从日报恢复历史登记记录」手动触发。"}
+    ]
+  },
   "1.14.89": {
     "date": "2026-12-15",
     "summary": "修复 12-14 记录被30天兜底搬到更早日期（11-21）：老记录先按所属日期页签定日期，记录已解决的也保留在当天。",
@@ -582,8 +590,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.89';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.89'; }
+      return v?String(v):'1.14.90';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.90'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -3916,27 +3924,42 @@ OWB_CHANGELOG_END */
      - 历史已解决：本次先留一份让你看到，下次同步删除
      - 只动脚本自动生成的记录（auto / autoGen）；手动新增、编辑过、改过状态的不动 */
   function pruneHistResolved(){
-    var out={marked:0, removed:0};
-    var day=tkTargetDay();
-    if(!/^\d{4}-\d{2}-\d{2}$/.test(day)) return out;
-    var keep=[];
-    (state.records||[]).forEach(function(r){
-      if(!r) return;
-      if(!(r.auto||r.autoGen) || r.edited){ keep.push(r); return; }
-      var rd=(r.kind==='ticket')
-        ? (dayOf(r.createdAt)||tkDayOf(r.ctime||''))
-        : (String(r.runDay||'').slice(0,10)||dayOf(r.createdAt));
-      if(!/^\d{4}-\d{2}-\d{2}$/.test(rd) || rd>=day){ keep.push(r); return; }
-      var done=stResolved(r.status)||tkIsDone(r.ticketStatus);
-      if(!done){ if(r.histDoneSeen) delete r.histDoneSeen; keep.push(r); return; }
-      if(r.histDoneSeen){ out.removed++; return; }
-      r.histDoneSeen=1; out.marked++; keep.push(r);
-    });
-    if(out.marked||out.removed){
-      state.records=keep;
-      try{ storeSet(KEY_R,state.records); }catch(e){}
-    }
-    return out;
+    /* ★永不删除历史记录：已解决的也保留（用户明确要求「问题解决了也要保留」）。
+       以前这里会把早于今天、已解决的自动记录在下次同步时删掉，导致历史登记消失。 */
+    return {marked:0, removed:0};
+  }
+  /* 从保存的日报（处理记录）里重建某天的历史登记记录——用于恢复被旧版 pruneHistResolved 删掉的记录。
+     只在「该天已经没有任何记录、且日报日期早于今天」时执行，避免重复添加。 */
+  function restoreFromReport(){
+    try{
+      var rp=state.report; if(!rp) return 0;
+      var day=String(rp.startDate||rp.endDate||'').slice(0,10);
+      if(!/^\d{4}-\d{2}-\d{2}$/.test(day)) return 0;
+      if(day>=todayStr()) return 0;
+      var has=(state.records||[]).some(function(x){ return x && String(x.runDay||'').slice(0,10)===day; });
+      if(has) return 0;
+      var issues=rp.issues||[]; if(!issues.length) return 0;
+      var cust=rp.clientName||'';
+      var n=0;
+      issues.forEach(function(it){
+        var nm=String(it.name||'').trim(); if(!nm) return;
+        var parts=nm.split(' · ');
+        var taskName=parts[0]||nm, shop=parts[1]||'';
+        var st=it.tagStatus==='resolved'?'已处理':(it.tagStatus==='client_assistance'?'待客户反馈':'处理中');
+        state.records.push({
+          id:uid(), customer:cust, tenant:cust, worktype:'运维',
+          content:'[自动监测] 计划「'+taskName+'」'+(shop?('· '+shop):'')+' 失败',
+          hours:'0.1', status:st, category:it.category||'平台异常',
+          risk:it.reason||'', err:'', createdAt:Date.now(),
+          auto:true, taskKey:taskName+'|'+shop, taskName:taskName, taskShop:shop,
+          jobUuid:'', planType:'', runDay:day,
+          failCol:'', firstFailAt:Date.now(), lastFailAt:Date.now(), restored:true
+        });
+        n++;
+      });
+      if(n) try{ storeSet(KEY_R,state.records); }catch(e){}
+      return n;
+    }catch(e){ return 0; }
   }
   function histPruneMsg(pr){
     if(!pr) return '';
@@ -6058,6 +6081,8 @@ OWB_CHANGELOG_END */
   state.tkBase  = storeGet(KEY_TKB, '') || '';
   state.portal  = storeGet(KEY_P, null) || { tenant:'', operator:'', at:0 };
   try{ migrateTenants(); }catch(e){}
+  /* 恢复被旧版删掉的历史登记（从保存的日报重建；该天没记录时才会做） */
+  try{ restoreFromReport(); }catch(e){}
   /* 老记录补上任务分类（按计划名识别，不覆盖用户手动改过的） */
   try{
     var ttChanged=false;
@@ -7690,6 +7715,11 @@ OWB_CHANGELOG_END */
       GM_registerMenuCommand('打开/关闭 运维日报工作台', function(){ togglePage(); });
       GM_registerMenuCommand('检查脚本更新', function(){ checkUpdate(true); });
       GM_registerMenuCommand('诊断更新检查（复制结果发我）', function(){ diagnoseUpdate(); });
+      GM_registerMenuCommand('从日报恢复历史登记记录', function(){
+        var n=restoreFromReport();
+        try{ renderRecords(); renderWorklog(); }catch(e){}
+        toast(n?('已从日报恢复 '+n+' 条历史登记'):'没有可恢复的日报记录（或该天已有登记）');
+      });
       GM_registerMenuCommand('导出失败记录明细（排障发我）', function(){
         var rs=(state.records||[]).filter(function(r){ return r && r.auto && inScope(r); });
         var lines=rs.map(function(r){
