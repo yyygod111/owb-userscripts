@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.97
+// @version      1.14.98
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,13 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.98": {
+    "date": "2026-12-16",
+    "summary": "修复设置当日总时长后工时合计不等于总时长：按当天所有客户名+__any__ 兜底写入并重新分配。",
+    "items": [
+      {"tag":"修复","title":"总时长一定落到当天记录上","desc":"之前按「门户客户名|日期」精确匹配，客户名稍有差异（或记录客户名不同）就取不到上限、不重分配。现在写入当天所有客户名，并加 __any__|日期 兜底；应用后立即重新分配，合计恰好等于总时长。"}
+    ]
+  },
   "1.14.97": {
     "date": "2026-12-16",
     "summary": "「当日总时长」控件移到「今日登记」页头部（工时/日报都从这边一键生成）。",
@@ -642,8 +649,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.97';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.97'; }
+      return v?String(v):'1.14.98';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.98'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -6603,13 +6610,19 @@ OWB_CHANGELOG_END */
      - 未自定义 → 沿用原规则：只有合计超过默认 2 小时才压缩。 */
   var KEY_HC='hour_cap_v1';
   function hourCapMap(){ try{ var m=storeGet(KEY_HC,{}); return (m&&typeof m==='object')?m:{}; }catch(e){ return {}; } }
+  function hcKey(customer, day){ return String(customer||'未命名').trim()+'|'+String(day||'').slice(0,10); }
   function dayCapOf(customer, day){
-    var m=hourCapMap(), k=String(customer||'未命名')+'|'+String(day||'').slice(0,10);
-    if(m[k]===undefined || m[k]===null || m[k]==='') return null;
-    var v=num(m[k]); return v>0?v:0;
+    var m=hourCapMap();
+    var ks=[hcKey(customer, day), hcKey('__any__', day)];
+    for(var i=0;i<ks.length;i++){
+      var raw=m[ks[i]];
+      if(raw===undefined || raw===null || raw==='') continue;
+      var v=num(raw); return v>0?v:0;
+    }
+    return null;
   }
   function setDayCap(customer, day, hours){
-    var m=hourCapMap(), k=String(customer||'未命名')+'|'+String(day||'').slice(0,10);
+    var m=hourCapMap(), k=hcKey(customer, day);
     if(hours===null || hours===undefined || hours==='') delete m[k];
     else m[k]=Math.max(0,num(hours));
     try{ storeSet(KEY_HC,m); }catch(e){}
@@ -7574,7 +7587,13 @@ OWB_CHANGELOG_END */
         var day=viewDay()||todayStr();
         if(!cust){ toast('先进入门户或先登记一条记录，再设置当日总时长'); return; }
         var v=hcIn.value.trim();
+        /* 写到「当前客户」以及当天所有出现过的客户名 + __any__ 兜底（防客户名细微差异对不上） */
         setDayCap(cust, day, v===''?null:v);
+        var names={}; names[cust]=1;
+        try{ rs0.forEach(function(r){ if(r.customer) names[r.customer]=1; }); }catch(e){}
+        try{ if(state.report&&state.report.clientName) names[state.report.clientName]=1; }catch(e){}
+        Object.keys(names).forEach(function(nn){ if(nn && nn!==cust) setDayCap(nn, day, v===''?null:v); });
+        setDayCap('__any__', day, v===''?null:v);
         var cp=capHoursByCustomer();
         try{ renderRecords(); renderWorklog(); }catch(e){}
         if(v==='') toast('已恢复 '+day+' 默认上限 '+DAY_CAP_HOURS+' 小时');
