@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.90
+// @version      1.14.91
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -29,6 +29,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.91": {
+    "date": "2026-12-16",
+    "summary": "修复 12-14 的 8 条失败没登记：登记改为按天页签各自归属，不再被跨天旧记录吞掉。",
+    "items": [
+      {"tag":"修复","title":"12-14 失败任务重新登记到 12-14","desc":"登记查重改为只在同一天页签内匹配。以前跨天匹配，12-14 的失败行会撞上之前被错搬的老记录（11-17/11-23），只改日期不登记，12-14 就成了空的。现在：当天没记录 → 把错位老记录挪回当天，仍没有就新登记一条。"},
+      {"tag":"修复","title":"不再按页签30天把老记录搬去11-17","desc":"回填修正只对记录了页签日期的记录生效；没存页签的老记录不再跨30天取最早，避免又被搬去更早日期。"}
+    ]
+  },
   "1.14.90": {
     "date": "2026-12-16",
     "summary": "不再删除已解决的历史记录（12-14 那批消失的根因），并从保存的日报把被删的历史登记恢复回来。",
@@ -590,8 +598,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.90';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.90'; }
+      return v?String(v):'1.14.91';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.91'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -1986,12 +1994,9 @@ OWB_CHANGELOG_END */
                 res();
               };
               if(tb){ tryQuery([tb]); return; }
-              /* 老记录没存页签 → 先查这个任务出现在哪个日期页签（哪个页签有它就属于哪天），
-                 再按那个页签查运行详情取最早开始时间；找不到页签才用 30 天兜底。 */
-              queryTaskTabDay(r.taskKey||'', r.taskName||'', jid, wide, function(td){
-                if(td){ r.tabDay=td; tryQuery([td]); }
-                else queryFirstRunDay(jid, wide, handle);
-              });
+              /* 老记录没存页签：不改它的日期（跨 30 天取最早会把记录搬去 11-17）。
+                 它的归属由巡检按日期页签重新登记时归位：同天无记录会挪它或被新登记覆盖。 */
+              res();
             }
             if(r.jobUuid) withJid(r.jobUuid);
             else findJobUuidByName(r.taskName, wide).then(withJid, function(){ res(); });
@@ -6628,7 +6633,8 @@ OWB_CHANGELOG_END */
     /* 查重按「同任务未结案」：今天的「待运行」行（时间空）与历史那次失败是同一任务，
        找到后把归档日纠正到第一次跑完那天，不重复建。 */
     /* ★只在同一天页签内查重：绝不跨天抓前一天/后一天的记录（那会把前一天任务搬进今天） */
-    var exist=autoOpen(tk, row, runDay, true);
+    /* 同一天页签内查重（每个日期页签的失败各自登记到当天） */
+    var exist=autoOpen(tk, row, runDay, false);
     if(exist){
       exist.lastFailAt=Date.now();
       var changed=false;
@@ -6767,15 +6773,31 @@ OWB_CHANGELOG_END */
         var rd=arc;
         if(!cols.length){ if(monResolve(row, String(row.tabDay||row.histDay||'').slice(0,10)||rd)) fixed++; }
         else{
-          var old=autoAny(tk, rd, row.name);
+          /* ① 当天已有记录 → 归当天，不动其他天的记录 */
+          var old=autoAny(tk, rd, row.name, true);
           if(old){
             var od=String(old.runDay||'').slice(0,10);
-            if(rd && (!od || rd<od)){
+            if(rd && od!==rd){
               old.runDay=rd;
               try{ storeSet(KEY_R,state.records); }catch(e){}
             }
           }
-          else if(monRegister(row, d, arc)) added++;
+          else{
+            /* ② 当天没有，但有一条没存页签、日期错位的同任务老记录（如被错搬到 11-17）→ 挪到当天 */
+            var legacy=null;
+            (state.records||[]).forEach(function(x){
+              if(legacy || !x || !x.auto || !inScope(x)) return;
+              if(x.tabDay) return;
+              if(x.taskKey!==tk && String(x.taskName||'').trim()!==String(row.name||'').trim()) return;
+              legacy=x;
+            });
+            if(legacy){
+              legacy.runDay=rd; legacy.tabDay=rd;
+              try{ storeSet(KEY_R,state.records); }catch(e){}
+            }
+            /* ③ 都没有 → 在当天登记新记录 */
+            else if(monRegister(row, d, arc)) added++;
+          }
         }
         return;
       }
