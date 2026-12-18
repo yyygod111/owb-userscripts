@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.108
+// @version      1.14.109
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -30,6 +30,13 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.109": {
+    "date": "2026-12-18",
+    "summary": "修复跨天恢复不及时结案：今天页签的成功行能结掉前几天归档的失败记录。",
+    "items": [
+      {"tag":"修复","title":"恢复后及时结案","desc":"以前失败记录归档在 12-15，今天(12-18)页签任务已恢复(已完成/成功(部分无数据))，但结案只限同一天页签，跨天记录永远关不掉、一直显示处理中。现在今天页签的成功放宽到结掉 rd<=当天的最近未结案记录（含计划名兜底）；历史页签仍严格限同一天防误结。"}
+    ]
+  },
   "1.14.108": {
     "date": "2026-12-18",
     "summary": "工作内容话术按卡片状态区分，明细再带上报错核心原因。",
@@ -722,8 +729,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.108';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.108'; }
+      return v?String(v):'1.14.109';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.109'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -7220,22 +7227,36 @@ OWB_CHANGELOG_END */
   }
 
   /* 该任务恢复成功 → 把登记的状态改成「已处理」 */
-  function monResolve(row, dayOverride){
+  function monResolve(row, dayOverride, strictSameDay){
     var tk=row.tk||row.key;
     /* dayOverride = 日期页签日期：历史页签的成功只结「那一天」的失败记录 */
     var dOverride=String(dayOverride||'').slice(0,10);
     var r=autoOpen(tk, row, dOverride||undefined);
-    /* 今天的成功行要结昨天/前天的失败：同一任务、同一店铺，找最近一条还没结案的自动记录。
-       登记时才严格按运行日区分；结案放宽，否则跨天恢复的记录永远关不掉。 */
+    /* ★今天的成功行要结昨天/前天的失败：同一任务、同一店铺，找最近一条还没结案的自动记录。
+       strictSameDay=true（历史页签）才严格限同一天；今天页签的成功放宽到 rd<=当天，
+       否则「很早就失败、今天恢复」的记录永远关不掉。 */
     if(!r){
       var day=dOverride||rowDay(row), latestMs=-1;
       (state.records||[]).forEach(function(x){
         if(!x || !x.auto || x.taskKey!==tk || !inScope(x) || stResolved(x.status)) return;
         var rd=String(x.runDay||'').slice(0,10);
         if(rd && day && rd>day) return;              /* 不结未来的记录 */
-        if(dOverride && rd && rd!==dOverride) return;/* 指定了页签日期：只认同一天（防跨天误结案） */
+        if(strictSameDay && dOverride && rd && rd!==dOverride) return; /* 历史页签：只认同一天 */
         var ms=num(x.lastFailAt)||num(x.createdAt)||0;
         if(ms>latestMs){ latestMs=ms; r=x; }
+      });
+    }
+    /* 计划名兜底（店铺串变化导致 taskKey 不同）：同样按天放宽/严格 */
+    if(!r && row.name){
+      var day2=dOverride||rowDay(row), latest2=-1;
+      (state.records||[]).forEach(function(x){
+        if(!x || !x.auto || !inScope(x) || stResolved(x.status)) return;
+        if(String(x.taskName||'').trim()!==String(row.name||'').trim()) return;
+        var rd=String(x.runDay||'').slice(0,10);
+        if(rd && day2 && rd>day2) return;
+        if(strictSameDay && dOverride && rd && rd!==dOverride) return;
+        var ms=num(x.lastFailAt)||num(x.createdAt)||0;
+        if(ms>latest2){ latest2=ms; r=x; }
       });
     }
     if(!r) return false;
@@ -7273,7 +7294,7 @@ OWB_CHANGELOG_END */
            - 成功的行 → 只结案「同一天」的失败记录（不跨天误结案）；
            - 失败的行 → 同任务已有记录就把归档日往更早改（第一次运行日期），没有才补登。 */
         var rd=arc;
-        if(!cols.length){ if(monResolve(row, String(row.tabDay||row.histDay||'').slice(0,10)||rd)) fixed++; }
+        if(!cols.length){ if(monResolve(row, String(row.tabDay||row.histDay||'').slice(0,10)||rd, true)) fixed++; }
         else{
           /* ① 当天已有记录 → 归当天，不动其他天的记录 */
           var old=autoAny(tk, rd, row.name, true);
