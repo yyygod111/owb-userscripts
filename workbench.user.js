@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.107
+// @version      1.14.108
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -30,6 +30,13 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.108": {
+    "date": "2026-12-18",
+    "summary": "工作内容话术按卡片状态区分，明细再带上报错核心原因。",
+    "items": [
+      {"tag":"优化","title":"话术按状态区分","desc":"处理中→正在排查处理中；待处理→已发现报错待排查处理；待客户反馈→待客户反馈确认；已处理/已完成→已定位原因并处理完成；未开始→待开始处理；阻塞暂停→阻塞暂停等待恢复。明细模式在话术后带报错核心原因（成功文案不算原因）。日报汇总仍按状态分别成句。"}
+    ]
+  },
   "1.14.107": {
     "date": "2026-12-18",
     "summary": "成功块不再拉进登记/问题统计：errCode 0000 且状态非失败的成功块直接跳过，老数据里的成功文案也不显示。",
@@ -715,8 +722,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.107';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.107'; }
+      return v?String(v):'1.14.108';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.108'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -6624,17 +6631,32 @@ OWB_CHANGELOG_END */
         var m=/计划「([^」]+)」/.exec(c); if(m) nm=m[1];
       }
       return '日常运维：处理「'+(nm||'任务')+'」'+(shop?('（'+shop+'）'):'')+
-             '报错，'+contentTail(r.status);
+             '报错，'+contentTail(r.status, errBriefForContent(r));
     }
     return c;
   }
-  /* 话术按任务状态区分：处理中/已处理/待客户反馈/等待恢复 */
-  function contentTail(st){
+  /* 从报错里提取一句核心原因（给工作内容话术用）：优先真实 errMessage，其次风险文本的第一句 */
+  function errBriefForContent(r){
+    if(!r) return '';
+    var why=errReason(r.err)||'';
+    if(!why) why=String(r.risk||'').replace(/具体报错[\s\S]*/,'').trim();
+    why=String(why).replace(/^\(\s*['"]?成功['"]?\s*,\s*[\s\S]*/,'').trim(); /* 成功块不当原因 */
+    if(!why || /成功/.test(why) && !/失败|异常|错误|超时|风控|滑块|失效/.test(why)) return '';
+    why=why.split(/[；;]/)[0].replace(/（\d{4}-\d{2}-\d{2}[^）]*）/g,'').trim();
+    return why.slice(0,60);
+  }
+  /* ★工作内容话术按卡片状态区分，并带上报错核心原因：一眼看出在处理什么、什么状态 */
+  function contentTail(st, reason){
     st=String(st||'');
-    if(st==='已处理'||st==='已完成') return '已定位原因并处理完成';
-    if(st==='待客户反馈') return '已定位原因，待客户反馈确认';
-    if(st==='未开始'||st==='阻塞暂停') return '已定位原因，等待任务恢复';
-    return '已定位原因并跟进重试';
+    var tail;
+    if(st==='已处理'||st==='已完成') tail='已定位原因并处理完成';
+    else if(st==='待客户反馈') tail='已定位原因，待客户反馈确认';
+    else if(st==='阻塞暂停') tail='已定位原因，任务阻塞暂停等待恢复';
+    else if(st==='未开始') tail='已发现报错，待开始处理';
+    else if(st==='待处理') tail='已发现报错，待排查处理';
+    else tail='正在排查处理中';            /* 处理中（默认） */
+    if(reason) tail+='：'+reason;
+    return tail;
   }
   /* 结案说明带日期：老数据只有「已恢复：16:58」的，用 resolvedAt 补上 YYYY-MM-DD */
   function displayNote(r){
