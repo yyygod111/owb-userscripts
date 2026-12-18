@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.109
+// @version      1.14.110
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -30,6 +30,13 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.110": {
+    "date": "2026-12-18",
+    "summary": "兜底结案：按当天成功行的计划名+店铺(去截断)匹配未结案记录，解决跨天恢复仍显示处理中。",
+    "items": [
+      {"tag":"修复","title":"恢复后仍处理中","desc":"v1.14.109 的跨天结案仍可能因 taskKey/页签日期对不上而漏结。现在巡检收尾增加兜底：拿当天两列成功的行，按计划名+店铺匹配未结案记录直接结案；店铺串支持被门户截断成「XX...」的前缀匹配，顺序不同也算命中；不同店铺不误结。"}
+    ]
+  },
   "1.14.109": {
     "date": "2026-12-18",
     "summary": "修复跨天恢复不及时结案：今天页签的成功行能结掉前几天归档的失败记录。",
@@ -729,8 +736,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.109';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.109'; }
+      return v?String(v):'1.14.110';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.110'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -7336,6 +7343,52 @@ OWB_CHANGELOG_END */
       if(cols.length) { if(monRegister(row, d, arc)) added++; }
       else { if(monResolve(row, arc)) fixed++; }
     });
+    /* ★兜底结案：逐行处理可能因为 taskKey/页签日期对不上而漏结。
+       这里用「当天成功行的计划名」直接匹配未结案记录，只要该任务今天已成功就结案。 */
+    try{
+      var okRows=[];
+      (rows||[]).forEach(function(row){
+        if(!row || !row.name) return;
+        if(row.merged) { if(!okTxt(row.ftxt)) return; }
+        else if(!(okTxt(row.ftxt) && okTxt(row.stxt))) return;
+        okRows.push({name:String(row.name).trim(), shop:String(row.shop||''), tk:row.tk||row.key||''});
+      });
+      function shopHit(a, b){
+        a=String(a||''); b=String(b||'');
+        if(!a || !b) return true;                     /* 任一侧没店铺 → 按计划名兜底 */
+        if(a===b) return true;
+        /* 门户行店铺常被截断成「得力京东自营官方旗舰...」→ 去省略号后做前缀/包含匹配 */
+        function norm(x){ return x.replace(/[…\.]{2,}/g,'').replace(/…/g,'').trim(); }
+        var sa=a.split(/[,，]/).map(norm).filter(Boolean);
+        var sb=b.split(/[,，]/).map(norm).filter(Boolean);
+        for(var i=0;i<sa.length;i++){
+          for(var j=0;j<sb.length;j++){
+            if(sa[i]===sb[j] || sa[i].indexOf(sb[j])>=0 || sb[j].indexOf(sa[i])>=0) return true;
+          }
+        }
+        return false;
+      }
+      if(okRows.length){
+        (state.records||[]).forEach(function(rec){
+          if(!rec || !rec.auto || stResolved(rec.status) || !inScope(rec)) return;
+          var nm=String(rec.taskName||'').trim();
+          if(!nm) return;
+          var hit=false;
+          for(var oi=0;oi<okRows.length;oi++){
+            var ok=okRows[oi];
+            if(ok.name===nm && (ok.tk===rec.taskKey || shopHit(rec.taskShop, ok.shop))){ hit=true; break; }
+          }
+          if(!hit) return;
+          rec.status='已处理';
+          rec.resolvedAt=Date.now();
+          rec.note='已恢复：'+dayOf(Date.now())+' '+nowTime()+'（自动结案）';
+          rec.risk=(rec.risk0||rec.risk||'')+'；已于 '+dayOf(Date.now())+' '+nowTime()+' 恢复成功';
+          fixed++;
+          try{ storeSet(KEY_R,state.records); }catch(e){}
+          state.monitor.resolved=(state.monitor.resolved||0)+1;
+        });
+      }
+    }catch(e){}
     if(added) JUST_ADDED_FIRST=Date.now();
     state.monitor.lastAt=Date.now();
     state.monitor.lastRows=(rows||[]).length;
