@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.105
+// @version      1.14.107
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -30,6 +30,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.107": {
+    "date": "2026-12-18",
+    "summary": "成功块不再拉进登记/问题统计：errCode 0000 且状态非失败的成功块直接跳过，老数据里的成功文案也不显示。",
+    "items": [
+      {"tag":"修复","title":"成功不当报错抓","desc":"以前只要报错文案有内容就算失败，把「('成功','电商罗盘登录成功')」这类成功块拉进登记。现在按 qsb 原版先判 errCode：0000/空且状态非失败=成功，直接跳过；只有 errCode 非0000 或 db/fileCollectionStatus=失败才算报错。"},
+      {"tag":"修复","title":"老数据里的成功文案也过滤","desc":"已存进 errItems/err 的成功明细在展示时再过滤一次，风险行和折叠明细都不再显示「登录成功」等成功文案，日报问题统计只留真实问题。"}
+    ]
+  },
   "1.14.105": {
     "date": "2026-12-16",
     "summary": "修复没存 jobUuid 的老记录被排除在补抓之外；加报错抓取诊断命令定位接口卡点。",
@@ -707,8 +715,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.105';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.105'; }
+      return v?String(v):'1.14.107';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.107'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -2952,16 +2960,20 @@ OWB_CHANGELOG_END */
     var out=[], seen={};
     (list||[]).forEach(function(x){
       var ec=String(x.errCode==null?'':x.errCode).trim();
-      /* ★按 qsb 原版字段取值：errMessage / description / inspectionErrMsg / fileCollectionErrorMessage / dbMsg 都算真实报错 */
       var msg=String(x.errMessage||x.message||x.description||x.errDetail||'').trim();
       var dmsg=String(x.fileCollectionErrorMessage||'').trim();
       var imsg=String(x.inspectionErrMsg||'').trim();
       var dbm=String(x.dbMsg||'').trim();
       var fc=String(x.fileCollectionStatus==null?'':x.fileCollectionStatus), db=String(x.dbStatus==null?'':x.dbStatus);
-      var codeBad=ec && ec!=='0000' && ec!=='0' && ec!=='null' && ec!=='None';
-      var bad=codeBad || !!msg || !!imsg || fc==='3' || db==='3';
+      /* ★按 qsb 原版：先判 errCode——0000/空 且状态不是失败 = 成功块，直接跳过，
+         哪怕文案里有「登录成功」等字样也不能算报错（这是之前把成功拉进登记的根因）。 */
+      var codeBad=ec && ec!=='0000' && ec!=='0' && ec!=='null' && ec!=='None' && ec!=='成功';
+      var statusBad=(fc==='3'||fc==='失败') || (db==='3'||db==='失败');
+      var bad=codeBad || statusBad;
       if(!bad) return;
       var why=msg||imsg||dmsg||(codeBad?('错误码 '+ec):'');
+      /* 保险：原因文案明显是「成功」且没有失败码/失败状态 → 跳过 */
+      if(!codeBad && !statusBad && /成功/.test(why)) return;
       if(!why && db==='3') why=(dbm && dbm!=='#无文件')?dbm:'数据入库失败';
       if(!why && fc==='3') why=dmsg||'取数执行失败';
       if(!why) why='运行失败';
@@ -2980,16 +2992,20 @@ OWB_CHANGELOG_END */
     var groups=[], idx={};
     (list||[]).forEach(function(x){
       var ec=String(x.errCode==null?'':x.errCode).trim();
-      /* ★按 qsb 原版字段取值：errMessage / description / inspectionErrMsg / fileCollectionErrorMessage / dbMsg 都算真实报错 */
       var msg=String(x.errMessage||x.message||x.description||x.errDetail||'').trim();
       var dmsg=String(x.fileCollectionErrorMessage||'').trim();
       var imsg=String(x.inspectionErrMsg||'').trim();
       var dbm=String(x.dbMsg||'').trim();
       var fc=String(x.fileCollectionStatus==null?'':x.fileCollectionStatus), db=String(x.dbStatus==null?'':x.dbStatus);
-      var codeBad=ec && ec!=='0000' && ec!=='0' && ec!=='null' && ec!=='None';
-      var bad=codeBad || !!msg || !!imsg || fc==='3' || db==='3';
+      /* ★按 qsb 原版：先判 errCode——0000/空 且状态不是失败 = 成功块，直接跳过，
+         哪怕文案里有「登录成功」等字样也不能算报错（这是之前把成功拉进登记的根因）。 */
+      var codeBad=ec && ec!=='0000' && ec!=='0' && ec!=='null' && ec!=='None' && ec!=='成功';
+      var statusBad=(fc==='3'||fc==='失败') || (db==='3'||db==='失败');
+      var bad=codeBad || statusBad;
       if(!bad) return;
       var why=msg||imsg||dmsg||(codeBad?('错误码 '+ec):'');
+      /* 保险：原因文案明显是「成功」且没有失败码/失败状态 → 跳过 */
+      if(!codeBad && !statusBad && /成功/.test(why)) return;
       if(!why && db==='3') why=(dbm && dbm!=='#无文件')?dbm:'数据入库失败';
       if(!why && fc==='3') why=dmsg||'取数执行失败';
       if(!why) why='运行失败';
@@ -6639,6 +6655,8 @@ OWB_CHANGELOG_END */
   function riskLine(r){
     if(!r) return '';
     var why=errReason(r.err);
+    /* ★成功文案不是问题：若报错只有「登录成功」这类成功块，不当问题统计 */
+    if(why && /成功/.test(why) && !/失败|异常|错误|超时|风控|滑块|失效/.test(why)) why='';
     if(why) return why;
     var raw=String(r.risk||'').replace(/具体报错[\s\S]*/,'').trim();
     /* 手工/工单记录：用户自己写的风险原样保留 */
@@ -6814,6 +6832,13 @@ OWB_CHANGELOG_END */
        绝不用 r.risk / r.failCol 这类列状态文字编造明细。 */
     var items=(r.errItems&&r.errItems.length)?r.errItems.slice():
       (r.err? parseErrItemsFromText(r.err, r.taskShop||'', r.failCol||'') : []);
+    /* ★老数据里可能已存了成功块当明细：展示时再过滤一次，成功的不进问题统计 */
+    items=items.filter(function(x){
+      var why=String((x&&x.why)||''), code=String((x&&x.code)||'');
+      if(code && code==='0000') return false;
+      if(/成功/.test(why) && !/失败|异常|错误|超时|风控|滑块|失效/.test(why)) return false;
+      return true;
+    });
     if(!items.length){
       /* 没抓到真实明细：给明确提示，方便你点「编辑」手填或重抓，而不是编一条假的 */
       return '<details class="owb-ei"><summary>🔍 报错明细 · 接口未返回具体报错</summary>'
