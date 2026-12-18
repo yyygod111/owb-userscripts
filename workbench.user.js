@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.110
+// @version      1.14.111
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -30,6 +30,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.111": {
+    "date": "2026-12-18",
+    "summary": "修复 v1.14.110 误结案：只认今天页签两列成功才结案，今天仍在运行/失败的不结，历史成功行不参与；已误结的能自动纠正。",
+    "items": [
+      {"tag":"修复","title":"没跑完不再被结案","desc":"v1.14.110 兜底把 pastDays 回看的历史成功行也算成「今天成功」，只要计划名对上就结案，导致今天还在运行中的任务被误标已处理。现在兜底只认今天页签(tabDay=今天、无histDay)且两列成功的行；今天仍有运行/失败行的任务一律不结；历史成功行只用于别的判断。"},
+      {"tag":"修复","title":"已误结的自动纠正","desc":"之前被自动结案、但今天该任务实际还在运行/待运行/失败的记录，巡检时会自动恢复成「处理中」，不再停留在错误的已处理状态。"}
+    ]
+  },
   "1.14.110": {
     "date": "2026-12-18",
     "summary": "兜底结案：按当天成功行的计划名+店铺(去截断)匹配未结案记录，解决跨天恢复仍显示处理中。",
@@ -736,8 +744,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.110';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.110'; }
+      return v?String(v):'1.14.111';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.111'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -7343,21 +7351,23 @@ OWB_CHANGELOG_END */
       if(cols.length) { if(monRegister(row, d, arc)) added++; }
       else { if(monResolve(row, arc)) fixed++; }
     });
-    /* ★兜底结案：逐行处理可能因为 taskKey/页签日期对不上而漏结。
-       这里用「当天成功行的计划名」直接匹配未结案记录，只要该任务今天已成功就结案。 */
+    /* ★兜底结案（严格）：只认「今天页签、且确实两列成功」的行；历史回看行一律不参与，
+       同一任务今天还有运行/失败行也不结案——绝不能把没跑完/仍失败的任务误标已处理。 */
     try{
-      var okRows=[];
+      var todayKey=todayStr(), okRows=[], notOk={};
       (rows||[]).forEach(function(row){
         if(!row || !row.name) return;
-        if(row.merged) { if(!okTxt(row.ftxt)) return; }
-        else if(!(okTxt(row.ftxt) && okTxt(row.stxt))) return;
-        okRows.push({name:String(row.name).trim(), shop:String(row.shop||''), tk:row.tk||row.key||''});
+        /* 历史回看行（pastDays）只用于别的判断，绝不能当「今天成功」来结案 */
+        if(row.histDay || (row.tabDay && row.tabDay!==todayKey)) return;
+        var nm=String(row.name).trim();
+        var isOk=row.merged?okTxt(row.ftxt):(okTxt(row.ftxt)&&okTxt(row.stxt));
+        if(isOk) okRows.push({name:nm, shop:String(row.shop||''), tk:row.tk||row.key||''});
+        else notOk[nm]=1;                       /* 今天有运行/失败/待运行 → 锁定不结 */
       });
       function shopHit(a, b){
         a=String(a||''); b=String(b||'');
-        if(!a || !b) return true;                     /* 任一侧没店铺 → 按计划名兜底 */
+        if(!a || !b) return true;
         if(a===b) return true;
-        /* 门户行店铺常被截断成「得力京东自营官方旗舰...」→ 去省略号后做前缀/包含匹配 */
         function norm(x){ return x.replace(/[…\.]{2,}/g,'').replace(/…/g,'').trim(); }
         var sa=a.split(/[,，]/).map(norm).filter(Boolean);
         var sb=b.split(/[,，]/).map(norm).filter(Boolean);
@@ -7368,11 +7378,24 @@ OWB_CHANGELOG_END */
         }
         return false;
       }
+      /* ★纠正误结：之前被自动结案、但今天该任务实际在运行/待运行/失败 → 恢复「处理中」 */
+      if(Object.keys(notOk).length){
+        (state.records||[]).forEach(function(rec){
+          if(!rec || !rec.auto || !inScope(rec) || !stResolved(rec.status)) return;
+          if(!/自动结案/.test(String(rec.note||''))) return;
+          var nmx=String(rec.taskName||'').trim();
+          if(!nmx || !notOk[nmx]) return;
+          rec.status='处理中'; rec.resolvedAt=0;
+          rec.note=''; rec.reopened=(rec.reopened||0)+1;
+          if(rec.risk0) rec.risk=rec.risk0;
+          try{ storeSet(KEY_R,state.records); }catch(e){}
+        });
+      }
       if(okRows.length){
         (state.records||[]).forEach(function(rec){
           if(!rec || !rec.auto || stResolved(rec.status) || !inScope(rec)) return;
           var nm=String(rec.taskName||'').trim();
-          if(!nm) return;
+          if(!nm || notOk[nm]) return;            /* 今天还没跑完/还失败 → 不结 */
           var hit=false;
           for(var oi=0;oi<okRows.length;oi++){
             var ok=okRows[oi];
