@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.113
+// @version      1.14.114
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号；同时统计客户群反馈问题
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -31,6 +31,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.114": {
+    "date": "2026-12-23",
+    "summary": "客户反馈与运维问题共用同一个当日总时长上限：按客户名归一化归并分配组，不再各分一次 2 小时。",
+    "items": [
+      {"tag":"修复","title":"客户反馈不再独占总时长","desc":"客户群反馈的客户名（如「浪莎针织」）与运维记录（如「浪莎针织有限公司」）写法不同，以前被当成两个客户各按 2 小时分配，导致客户反馈一条独吞 2.0h。现在工时分配按 tnSame 归并同客户，所有当天问题（客户反馈 + 运维 + 工单）共用同一个总时长上限；新增反馈记录也优先沿用门户客户名。"},
+      {"tag":"优化","title":"超过最低可分配份数时提示","desc":"当当天条数超过「总时长×10」份（每条最低 0.1h）时，工时页明确提示已按最低 0.1h/条分配，合计会高于上限，可调高总时长或忽略部分记录。"}
+    ]
+  },
   "1.14.113": {
     "date": "2026-12-23",
     "summary": "修复更新检查扫出落后版本：移除会缓存 12 小时的 gcore jsDelivr 节点，只保留无缓存的托管 / GitHub API / fastly 三路。",
@@ -761,8 +769,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.113';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.113'; }
+      return v?String(v):'1.14.114';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.114'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -4833,7 +4841,8 @@ OWB_CHANGELOG_END */
     state.records.push({
       id:rid, kind:'feedback', auto:false,
       tenant:scopeTenant()||cfCustOf(it)||brand,
-      customer:cfCustOf(it)||scopeTenant()||'未命名',
+      /* 客户名优先跟当前门户一致，客户反馈与运维问题才共用同一个工时分配组 */
+      customer:scopeTenant()||cfCustOf(it)||'未命名',
       runDay:day, createdAt:it.created_at||it.msg_time,
       taskName:brand, taskShop:it.sender_name||'',
       content:'客户群反馈：处理「'+brand+'」客户反馈的问题',
@@ -7160,6 +7169,8 @@ OWB_CHANGELOG_END */
       if(topCap===null) topCap=DAY_CAP_HOURS;
       capTxt=' · 单客户最高 '+fmtHours(top.hours)+'/'+topCap+' 小时'+(dayCapOf(top.name,wlDay)!==null?'（自定义）':'');
       if(top.hours>topCap+0.001) capTxt+='（'+top.name+' 手填已超）';
+      var minUnits=Math.round(topCap*10);
+      if(rs.length>minUnits) capTxt+=' · ⚠ 当天 '+rs.length+' 条超过 '+fmtHours(topCap)+'h 可分的 '+minUnits+' 份（0.1h/条），已按最低 0.1h 分配，合计会高于上限';
     }
     S('owb-wl-meta').textContent=(viewDay()||'全部日期')+' · '+rs.length+' 条 · 合计 '+fmtHours(total)+' 小时'
       +'（工单 '+st.tk+' / 运维 '+st.ops+'：'+taskTypeBreak(st)+' / 客户反馈 '+st.fb+'）'
@@ -7353,19 +7364,29 @@ OWB_CHANGELOG_END */
   function h32(s){ s=String(s||''); var h=2166136261; for(var i=0;i<s.length;i++){ h^=s.charCodeAt(i); h=Math.imul(h,16777619)>>>0; } return h>>>0; }
 
   function capHoursByCustomer(){
-    var g={}, order=[];
+    /* ★同一客户可能写法不同（如「浪莎针织」客户群反馈 vs「浪莎针织有限公司」运维记录），
+       必须用 tnSame 归并到同一个组，共用同一个当日总时长上限，绝不各分一次。 */
+    var groups=[];
     scopedRecords().forEach(function(r){
       var day=recDayOf(r)||dayOf(r.createdAt)||'';
       var c=r.customer||'未命名';
-      var k=c+'|'+day;
-      if(!g[k]){ g[k]={name:c, day:day, recs:[]}; order.push(k); }
-      g[k].recs.push(r);
+      var cell=null;
+      for(var i=0;i<groups.length;i++){
+        if(groups[i].day===day && tnSame(groups[i].names[0],c)){ cell=groups[i]; break; }
+      }
+      if(!cell){ cell={day:day, names:[], recs:[]}; groups.push(cell); }
+      if(cell.names.indexOf(c)<0) cell.names.push(c);
+      cell.recs.push(r);
     });
     var changed=false, warn=[];
-    order.forEach(function(k){
-      var cell=g[k], recs=cell.recs;
+    groups.forEach(function(cell){
+      var recs=cell.recs;
       if(!recs.length) return;
-      var cap=dayCapOf(cell.name, cell.day);
+      var cap=null;
+      for(var ni=0;ni<cell.names.length;ni++){
+        var cv=dayCapOf(cell.names[ni], cell.day);
+        if(cv!==null){ cap=cv; break; }
+      }
       var targetU=(cap!==null)?Math.round(cap*10):Math.round(DAY_CAP_HOURS*10);
       /* ★所有当天记录都参与分配（人工/自动一视同仁），绝不出现 0 小时。
          手动锁定（hoursManual）的记录保留用户填的值，其余分剩下的，合计仍=总时长。 */
@@ -7380,11 +7401,11 @@ OWB_CHANGELOG_END */
       if(!flex.length){
         /* 全被手动锁定：只做校验提示，不强行覆盖用户填的值 */
         var tot=fixedU;
-        if(tot!==targetU) warn.push(cell.name);
+        if(tot!==targetU) warn.push(cell.names.join('/'));
         return;
       }
       var avail=targetU-fixedU;
-      if(avail<flex.length){ avail=flex.length; warn.push(cell.name); } /* 每条至少 1 份(0.1h) */
+      if(avail<flex.length){ avail=flex.length; warn.push(cell.names.join('/')); } /* 每条至少 1 份(0.1h) */
       var ids=flex.map(function(r){ return String(r.id||''); }).join(',');
       var weights=flex.map(function(r){ return 1 + (h32(String(r.id||'')+'|'+avail+'|'+ids) % 9); });
       var wsum=weights.reduce(function(a,b){ return a+b; },0)||1;
