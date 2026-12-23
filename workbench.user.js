@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.112
+// @version      1.14.113
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号；同时统计客户群反馈问题
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -31,6 +31,13 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.113": {
+    "date": "2026-12-23",
+    "summary": "修复更新检查扫出落后版本：移除会缓存 12 小时的 gcore jsDelivr 节点，只保留无缓存的托管 / GitHub API / fastly 三路。",
+    "items": [
+      {"tag":"修复","title":"不再扫出旧版本号","desc":"gcore.jsdelivr.net 对 @main 分支缓存长达 12 小时，带防缓存参数也仍是旧文件（一直停在 1.14.111），导致「诊断更新检查」或只能连上该节点的电脑看到落后版本。现在移除这条通道，同时把本地版本回落值与 @version 对齐。"}
+    ]
+  },
   "1.14.112": {
     "date": "2026-12-23",
     "summary": "接入「消息接收服务」客户群反馈：按客户消息时间归日、按门户客户匹配，自动计入今日登记、日报问题统计、工时分配与钉钉文本。",
@@ -754,8 +761,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.111';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.111'; }
+      return v?String(v):'1.14.113';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.113'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -1124,7 +1131,8 @@ OWB_CHANGELOG_END */
     'https://owb-userscript.app.workbuddy.host/workbench.user.js?sharecode=AR2FXIOUJM',
     /* GitHub 仓库原文：push 完立即最新，作为托管没及时更新时的兜底；国内可能不通或限流 */
     'https://api.github.com/repos/yyygod111/owb-userscripts/contents/workbench.user.js?ref=main',
-    'https://gcore.jsdelivr.net/gh/yyygod111/owb-userscripts@main/workbench.user.js',
+    /* 曾经还有 gcore.jsdelivr.net，但它对 @main 分支缓存 12 小时（加时间戳也无效），
+       发版后仍返回旧版本，导致更新检查扫出落后的版本号；已移除，改用 fastly 节点。 */
     'https://fastly.jsdelivr.net/gh/yyygod111/owb-userscripts@main/workbench.user.js'
   ];
   var UPDATE_HOME='https://owb-userscript.app.workbuddy.host/workbench.user.js?sharecode=AR2FXIOUJM';
