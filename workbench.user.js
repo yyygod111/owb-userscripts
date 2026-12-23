@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.111
-// @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号
+// @version      1.14.112
+// @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号；同时统计客户群反馈问题
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
 // @match        https://dep-cloud-fe-ops.ii-ai.tech/*
@@ -25,11 +25,21 @@
 // @connect      api.github.com
 // @connect      127.0.0.1
 // @connect      10.20.2.61
+// @connect      message-receiver-api-88995.app.workbuddy.host
 // @run-at       document-end
 // ==/UserScript==
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.112": {
+    "date": "2026-12-23",
+    "summary": "接入「消息接收服务」客户群反馈：按客户消息时间归日、按门户客户匹配，自动计入今日登记、日报问题统计、工时分配与钉钉文本。",
+    "items": [
+      {"tag":"新增","title":"客户群反馈统计","desc":"从接口 GET /api/messages 拉取客户群反馈问题（问题原文、群名、发送人、状态、根因/方案），按北京时间消息日期归到当天，同一条反馈只登记一次；状态随接口同步，人工改过的状态不会被覆盖。"},
+      {"tag":"新增","title":"日报与工时一起算","desc":"客户反馈在日报里单列「客户反馈」分类，在工时文本里按 5 行模板生成并参与当天总时长随机分配（合计仍等于你设的上限，不出现 0），一键生成时同步进钉钉待填队列。"},
+      {"tag":"新增","title":"客户匹配可控","desc":"默认只统计当前门户客户；群名/客户名对不上时可点「归到当前客户」建立映射，或一键「纳入全部客户」；已自动答疑/重复/误报的反馈不计入问题统计。"}
+    ]
+  },
   "1.14.111": {
     "date": "2026-12-18",
     "summary": "修复 v1.14.110 误结案：只认今天页签两列成功才结案，今天仍在运行/失败的不结，历史成功行不参与；已误结的能自动纠正。",
@@ -1583,8 +1593,9 @@ OWB_CHANGELOG_END */
       if(f==='done') return stResolved(st);
       if(f==='open') return !stResolved(st);
       if(f==='ticket') return r.kind==='ticket';
-      if(f==='ops') return r.kind!=='ticket';
-      if(f.indexOf('tt:')===0) return r.kind!=='ticket' && taskTypeOf(r)===f.slice(3);
+      if(f==='feedback') return r.kind==='feedback';
+      if(f==='ops') return r.kind!=='ticket' && r.kind!=='feedback';
+      if(f.indexOf('tt:')===0) return r.kind!=='ticket' && r.kind!=='feedback' && taskTypeOf(r)===f.slice(3);
       if(f.indexOf('st:')===0) return f.slice(3)==='其他' ? !/^(待处理|处理中|待客户反馈)$/.test(st) && !stResolved(st) : st===f.slice(3);
       return true;
     });
@@ -1599,14 +1610,16 @@ OWB_CHANGELOG_END */
   /* 记录统计：已解决 / 未解决（含待处理、处理中、待客户反馈），只算当前门户；
      传 list 时按传入的记录算（日历切到某天时只统计那天） */
   function recStats(list){
-    var s={total:0,done:0,open:0,wait:0,doing:0,client:0,other:0,tk:0,tkDone:0,ops:0,opsDone:0,
+    var s={total:0,done:0,open:0,wait:0,doing:0,client:0,other:0,tk:0,tkDone:0,ops:0,opsDone:0,fb:0,fbDone:0,
            tt:{'日常任务':0,'实时任务':0,'回溯任务':0}};
     (list||scopedRecords()).forEach(function(r){
       s.total++;
-      var isTk=(r.kind==='ticket');
-      if(isTk) s.tk++; else { s.ops++; s.tt[taskTypeOf(r)]++; }
+      var isTk=(r.kind==='ticket'), isFb=(r.kind==='feedback');
+      if(isTk) s.tk++;
+      else if(isFb) s.fb++;
+      else { s.ops++; s.tt[taskTypeOf(r)]++; }
       var st=r.status||'处理中';
-      if(stResolved(st)){ s.done++; if(isTk) s.tkDone++; else s.opsDone++; return; }
+      if(stResolved(st)){ s.done++; if(isTk) s.tkDone++; else if(isFb) s.fbDone++; else s.opsDone++; return; }
       s.open++;
       if(st==='待处理') s.wait++;
       else if(st==='处理中') s.doing++;
@@ -2792,7 +2805,7 @@ OWB_CHANGELOG_END */
     var changed=false;
     try{
       (state.records||[]).forEach(function(r){
-        if(!r || r.kind==='ticket' || r.taskTypeManual || !r.auto) return;
+        if(!r || r.kind==='ticket' || r.kind==='feedback' || r.taskTypeManual || !r.auto) return;
         var t=planTypeLookup(m,{jobUuid:r.jobUuid||'',jobName:r.taskName||''});
         if(!t) return;
         if(r.planType!==t){ r.planType=t; changed=true; }
@@ -3468,6 +3481,7 @@ OWB_CHANGELOG_END */
     /* auto=脚本自己在「跟到今天」时调的，不算用户手动选过；用户点日历/预约/今天 才算选过 */
     if(!auto) state.dayPicked=true;
     try{ storeSet('owb_day_v1', state.viewDay); }catch(e){}
+    try{ cfApplyToDay(); }catch(e){}
     try{ renderRecords(); renderWorklog(); }catch(e){}
     scrollRegTop();
   }
@@ -4690,6 +4704,316 @@ OWB_CHANGELOG_END */
       +'</div>';
   }
 
+  /* ============ 客户群反馈（消息接收服务 /api/messages）============
+     来源：客户群里发的问题经「消息接收服务」入库，按客户消息时间(北京时间)归日。
+     只把「当前门户客户」当天的问题写进登记，从而同时进入日报问题统计、工时文本、
+     当日总时长分配与钉钉待填队列；同一条反馈只登记一次，状态随接口同步。 */
+  var KEY_CF='customer_feedback_v1';
+  var KEY_CF_CFG='cf_config_v1';
+  var CF_DEF_BASE='https://message-receiver-api-88995.app.workbuddy.host';
+  var CF_DEF_CODE='XL3RIHGITD';
+  var CF_TTL=5*60*1000;
+  var CF_FETCHING=false, CF_WAITERS=[], CF_MAP_CACHE=null;
+  function cfCfg(){
+    var d={base:CF_DEF_BASE, sharecode:CF_DEF_CODE, allCustomers:false, auto:true, hidden:[], map:{}};
+    try{ var m=storeGet(KEY_CF_CFG,null); if(m&&typeof m==='object'){ for(var k in d){ if(m[k]!==undefined) d[k]=m[k]; } } }catch(e){}
+    return d;
+  }
+  function cfMap(){
+    if(CF_MAP_CACHE) return CF_MAP_CACHE;
+    try{ CF_MAP_CACHE=(storeGet(KEY_CF_CFG,{}).map)||{}; }catch(e){ CF_MAP_CACHE={}; }
+    return CF_MAP_CACHE;
+  }
+  function cfSetCfg(k,v){
+    var c=cfCfg(); c[k]=v;
+    if(k==='map') CF_MAP_CACHE=v;
+    try{ storeSet(KEY_CF_CFG,c); }catch(e){}
+    return c;
+  }
+  /* 群名取客户品牌：去掉 &实在智能 / 取数宝沟通群 等后缀与前置括号 */
+  function cfGroupBrand(g){
+    var s=String(g||'').trim().replace(/^[（(][^）)]*[）)]/,'');
+    s=s.split(/[&＆|｜\-—–]/)[0];
+    s=s.replace(/(实在智能|实在取数宝|取数宝|项目服务群|售后服务群|沟通群|服务群|售后群|对接群|交流群|技术支持群|问题快速响应处理|内部沟通群|实施群|运维群|客户群|群)$/g,'');
+    return s.trim();
+  }
+  /* 把 {'张三': ['问题内容']} 这类原文整理成一句人话 */
+  function cfClean(s){
+    s=String(s==null?'':s).trim();
+    if(!s) return '';
+    var m=s.match(/\[\s*['"]([^'"]{4,})['"]\s*\]/);
+    if(m) s=m[1];
+    else if(/^\{['"]/.test(s)){
+      var parts=s.match(/['"]([^'"]{4,})['"]/g)||[];
+      if(parts.length) s=parts.map(function(x){ return x.slice(1,-1); }).join('；');
+    }
+    return s.replace(/@[^\s]*小助手[\w\u4e00-\u9fa5-]*/g,'').replace(/\s+/g,' ').trim();
+  }
+  /* 北京时间日期/时刻：接口顶层时间多为 UTC(+00:00)，payload 里常带 +08:00；
+     统一按 UTC+8 换算，不依赖浏览器本机时区 */
+  function cfBeijingDt(s){
+    s=String(s||'').trim();
+    var m=/^(\d{4})-(\d{2})-(\d{2})/.exec(s); if(!m) return '';
+    if(!/(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(s.slice(10))) return m[0]+' '+((s.slice(11,16))||'00:00');
+    var ms=Date.parse(s); if(isNaN(ms)) return m[0];
+    var dt=new Date(ms+8*3600000);
+    return dt.getUTCFullYear()+'-'+String(dt.getUTCMonth()+1).padStart(2,'0')+'-'+String(dt.getUTCDate()).padStart(2,'0')
+      +' '+String(dt.getUTCHours()).padStart(2,'0')+':'+String(dt.getUTCMinutes()).padStart(2,'0');
+  }
+  function cfDayOf(it){
+    return cfBeijingDt((it&&it.payload&&it.payload.msg_time)||(it&&it.msg_time)||(it&&it.created_at)||'').slice(0,10);
+  }
+  function cfTimeOf(it){
+    return cfBeijingDt((it&&it.payload&&it.payload.msg_time)||(it&&it.msg_time)||'').slice(11,16);
+  }
+  /* 自动答疑 / 重复 / 误报不算问题，不进问题统计 */
+  function cfSkip(it){
+    if(!it) return true;
+    var ct=String(it.close_type||'').toLowerCase();
+    if(ct==='auto_answered'||ct==='false_positive'||ct==='duplicate') return true;
+    if(String(it.intent_type||'issue')!=='issue') return true;
+    return false;
+  }
+  function cfStatusOf(it){
+    var s=String(it.status||'pending').toLowerCase();
+    return (s==='done'||s==='archived') ? '已处理' : '处理中';
+  }
+  function cfCustOf(it){
+    var orig=String((it&&it.customer)||cfGroupBrand(it&&it.group_name)||'').trim();
+    var mp=cfMap();
+    return mp[orig] || mp[cfGroupBrand(it&&it.group_name)] || orig;
+  }
+  function cfHitTenant(it, ten){
+    if(!ten) return true;
+    var c=cfCustOf(it), b=cfGroupBrand(it&&it.group_name);
+    return tnSame(c,ten) || tnSame(b,ten) || tnSame(String((it&&it.group_name)||''),ten);
+  }
+  function cfRiskOf(it){
+    var p=cfClean(it.problem_desc), q=cfClean(it.raw_question), c=cfClean(it.problem_cause);
+    var out=(p && p!=='待排查') ? p : (q || p || c || '客户群反馈问题，待排查');
+    if(c && c!=='待排查' && c!==out && out.indexOf(c)<0) out+='；原因：'+c;
+    return out.slice(0,300);
+  }
+  function cfNoteOf(it){
+    if(!stResolved(cfStatusOf(it))) return '';
+    var d=cfBeijingDt(it.created_at||it.msg_time||'').slice(0,10)||todayStr();
+    var extra=cfClean(it.root_cause||it.solution||'');
+    return '已处理：'+d+(extra?(' · '+extra.slice(0,120)):'');
+  }
+  /* 同一条反馈只登记一次；已存在的只同步状态/原因/结案说明，不动工时与人工锁定 */
+  function cfUpsertRecord(it, day){
+    var rid='cf_'+it.id, brand=cfGroupBrand(it.group_name)||it.group_name||'客户群';
+    var rec=null;
+    for(var i=0;i<(state.records||[]).length;i++){
+      if(state.records[i] && state.records[i].id===rid){ rec=state.records[i]; break; }
+    }
+    var fb={ id:it.id, ticket_id:it.ticket_id||'', group_name:it.group_name||'', customer:it.customer||'',
+      sender_name:it.sender_name||'', msg_time:it.msg_time||'', status:it.status||'',
+      close_type:it.close_type||'', root_cause:it.root_cause||'', solution:it.solution||'',
+      problem_desc:it.problem_desc||'', problem_cause:it.problem_cause||'', raw_question:it.raw_question||'',
+      source_channel:it.source_channel||'' };
+    if(rec){
+      var ch=false;
+      if(!rec.statusManual && rec.status!==cfStatusOf(it)){ rec.status=cfStatusOf(it); ch=true; }
+      var nk=cfNoteOf(it);
+      if(nk && rec.note!==nk && !rec.noteManual){ rec.note=nk; ch=true; }
+      var rk=cfRiskOf(it);
+      if(rk && rec.risk!==rk && !rec.riskManual){ rec.risk=rk; ch=true; }
+      if(!rec.feedback || rec.feedback.status!==fb.status){ rec.feedback=fb; ch=true; }
+      return ch;
+    }
+    state.records.push({
+      id:rid, kind:'feedback', auto:false,
+      tenant:scopeTenant()||cfCustOf(it)||brand,
+      customer:cfCustOf(it)||scopeTenant()||'未命名',
+      runDay:day, createdAt:it.created_at||it.msg_time,
+      taskName:brand, taskShop:it.sender_name||'',
+      content:'客户群反馈：处理「'+brand+'」客户反馈的问题',
+      risk:cfRiskOf(it), err:'', status:cfStatusOf(it),
+      category:'客户反馈', worktype:'客户反馈', hours:'0',
+      note:cfNoteOf(it), feedback:fb
+    });
+    return true;
+  }
+  function cfFetch(cb, force){
+    var cfg=cfCfg(), cache=storeGet(KEY_CF,null);
+    if(!force && cache && Array.isArray(cache.items) && cache.at && Date.now()-cache.at<CF_TTL){
+      if(cb) cb({ok:true,items:cache.items,count:cache.items.length,cached:true}); return;
+    }
+    if(CF_FETCHING){ CF_WAITERS.push(cb); return; }
+    CF_FETCHING=true;
+    var url=String(cfg.base||CF_DEF_BASE).replace(/\/$/,'')+'/api/messages?sharecode='+encodeURIComponent(cfg.sharecode||CF_DEF_CODE)+'&limit=10000';
+    function done(res){
+      CF_FETCHING=false;
+      var ws=CF_WAITERS.slice(); CF_WAITERS=[];
+      try{ var n=cfApplyToDay(); if(n){ renderRecords(); renderWorklog(); } }catch(e){}
+      try{ renderFeedback(); }catch(e){}
+      if(cb) cb(res);
+      ws.forEach(function(w){ if(w) w(res); });
+    }
+    pageFetch(url,{credentials:'omit'}).then(function(res){
+      if(!res.ok) throw new Error('HTTP '+res.status);
+      return res.json();
+    }).then(function(j){
+      var items=(j&&Array.isArray(j.items))?j.items:[];
+      storeSet(KEY_CF,{at:Date.now(),items:items,err:''});
+      done({ok:true,items:items,count:items.length});
+    }).catch(function(e){
+      storeSet(KEY_CF,{at:(cache&&cache.at)||0,items:(cache&&cache.items)||[],err:String(e&&e.message||e)});
+      toast('客户群反馈同步失败：'+String(e&&e.message||e));
+      done({ok:false,err:String(e&&e.message||e)});
+    });
+  }
+  /* 把「当前查看日期 + 当前门户客户」的反馈写入登记（不自动写历史全部日期，避免历史工时被改动） */
+  function cfApplyToDay(cb){
+    var cfg=cfCfg();
+    if(cfg.auto===false){ try{ renderFeedback(); }catch(e){} if(cb) cb(0); return 0; }
+    var cache=storeGet(KEY_CF,null);
+    if(!cache || !Array.isArray(cache.items)){
+      cfFetch(function(){ cfApplyToDay(cb); }); return 0;
+    }
+    if(cache.at && Date.now()-cache.at>CF_TTL && !CF_FETCHING) cfFetch();
+    var day=viewDay()||todayStr(), ten=scopeTenant(), added=0;
+    (cache.items||[]).forEach(function(it){
+      if(!it || cfSkip(it)) return;
+      if(cfDayOf(it)!==day) return;
+      if(cfg.hidden && cfg.hidden.indexOf(String(it.id))>=0) return;
+      if(!cfg.allCustomers && ten && !cfHitTenant(it,ten)) return;
+      if(cfUpsertRecord(it,day)) added++;
+    });
+    if(added){ try{ storeSet(KEY_R,state.records); }catch(e){} try{ capHoursByCustomer(); }catch(e){} }
+    try{ renderFeedback(); }catch(e){}
+    if(cb) cb(added);
+    return added;
+  }
+  function cfDayItems(){
+    var cfg=cfCfg(), cache=storeGet(KEY_CF,null), day=viewDay()||todayStr(), ten=scopeTenant();
+    var items=(cache&&Array.isArray(cache.items))?cache.items:[];
+    var hit=[], other=0;
+    items.forEach(function(it){
+      if(!it || cfSkip(it) || cfDayOf(it)!==day) return;
+      if(cfg.hidden && cfg.hidden.indexOf(String(it.id))>=0) return;
+      if(cfg.allCustomers || !ten || cfHitTenant(it,ten)) hit.push(it); else other++;
+    });
+    return {hit:hit, other:other, cache:cache, day:day, ten:ten};
+  }
+  function renderFeedback(){
+    var box=S('owb-cf-list'), st=S('owb-cf-state'), dot=S('owb-cf-dot');
+    if(!box) return;
+    var cfg=cfCfg(), d=cfDayItems(), hit=d.hit, all=hit.slice().sort(function(a,b){
+      var A=cfStatusOf(a)==='已处理'?1:0, B=cfStatusOf(b)==='已处理'?1:0;
+      return A-B;
+    });
+    var open=hit.filter(function(x){ return cfStatusOf(x)!=='已处理'; }).length;
+    if(st){
+      st.textContent=(d.cache&&d.cache.items?'已同步 · ':'未同步 · ')+d.day.slice(5)+' '+hit.length+' 条'
+        +(open?('（未解决 '+open+'）'):'');
+    }
+    if(dot) dot.className=(hit.length?'owb-dot on':'owb-dot');
+    var allBtn=S('owb-cf-all');
+    if(allBtn) allBtn.textContent=cfg.allCustomers?'仅当前客户':'纳入全部客户';
+    var onEl=S('owb-cf-on');
+    if(onEl) onEl.checked=cfg.auto!==false;
+    if(!all.length){
+      box.innerHTML='<div style="color:#94a3b8;font-size:11px;padding:6px 2px;line-height:1.7">'
+        +(d.cache&&d.cache.items
+          ? (d.day+' 没有匹配到「'+esc(d.ten||'当前客户')+'」的客户群反馈'
+            +(d.other?('；另有 '+d.other+' 条属于其它客户，可点「纳入全部客户」或给反馈点「归到当前客户」'):'')
+            +'。')
+          : '点「同步客户反馈」从消息接收服务拉取客户群问题；按客户消息时间归日，自动计入登记、工时和日报。')
+        +'</div>';
+      return;
+    }
+    var show=all.slice(0,8);
+    box.innerHTML=show.map(function(it){
+      var done=cfStatusOf(it)==='已处理', brand=cfGroupBrand(it.group_name)||it.group_name||'客户群';
+      var txt=cfRiskOf(it), tm=cfTimeOf(it);
+      return '<div class="owb-tkrow"><div class="l"><b>'+esc(brand)+(it.sender_name?(' · '+esc(it.sender_name)):'')+'</b>'
+        +'<span class="cn">'+esc(txt)+'</span>'
+        +'<span class="cn">'+esc(cfCustOf(it)||'未命名客户')+(tm?(' · '+esc(tm)):'')+(it.ticket_id?(' · '+esc(it.ticket_id)):'')+'</span>'
+        +'</div><div class="r"><span class="owb-tkst '+(done?'ok':'warn')+'">'+(done?'已处理':'处理中')+'</span>'
+        +(!cfg.allCustomers && d.ten && !cfHitTenant(it,d.ten)
+          ? '<button class="owb-mini cf-bind" data-cfbind="'+esc(cfCustOf(it)||brand)+'" title="把这条反馈的客户归到当前门户">归到当前客户</button>' : '')
+        +'<button class="owb-mini cf-hide" data-cfhide="'+esc(it.id)+'" title="这条反馈不统计进日报与工时">忽略</button>'
+        +'</div></div>';
+    }).join('')+'<div class="owb-tkfoot">显示 '+show.length+' / 当天 '+hit.length+' 条'
+      +(d.other?(' · 其它客户 '+d.other+' 条未纳入'):'')
+      +(d.cache&&d.cache.at?(' · 缓存 '+new Date(d.cache.at).toLocaleTimeString()):'')
+      +(d.cache&&d.cache.err?(' · 上次同步失败：'+esc(d.cache.err)):'')+'</div>';
+  }
+  function cfBind(){
+    var sync=S('owb-cf-sync');
+    if(sync) sync.onclick=function(){
+      toast('正在同步客户群反馈…');
+      cfFetch(function(res){
+        if(res&&res.ok){
+          try{ renderRecords(); renderWorklog(); refreshAll(); }catch(e){}
+          toast('客户群反馈已同步：共 '+res.count+' 条历史反馈，已按当天+当前客户计入');
+        }
+      }, true);
+    };
+    var allBtn=S('owb-cf-all');
+    if(allBtn) allBtn.onclick=function(){
+      var c=cfCfg(); cfSetCfg('allCustomers',!c.allCustomers);
+      cfApplyToDay();
+      try{ renderRecords(); renderWorklog(); refreshAll(); }catch(e){}
+      toast(cfgAllText());
+    };
+    var onEl=S('owb-cf-on');
+    if(onEl) onEl.onchange=function(){
+      cfSetCfg('auto',!!this.checked);
+      if(this.checked){ cfFetch(function(){ cfApplyToDay(); renderRecords(); renderWorklog(); refreshAll(); }); }
+      else { refreshAll(); }
+      toast(this.checked?'已开启客户群反馈自动统计':'已暂停客户群反馈自动统计');
+    };
+    var cfgBtn=S('owb-cf-cfg');
+    if(cfgBtn) cfgBtn.onclick=function(){
+      var c=cfCfg();
+      var b=prompt('消息接收服务地址（Base URL）：', c.base);
+      if(b===null) return;
+      var s=prompt('sharecode（URL 查询参数鉴权）：', c.sharecode);
+      if(s===null) return;
+      cfSetCfg('base',String(b).trim()||CF_DEF_BASE);
+      cfSetCfg('sharecode',String(s).trim()||CF_DEF_CODE);
+      toast('接口配置已保存，正在重新同步');
+      cfFetch(function(){ cfApplyToDay(); renderRecords(); renderWorklog(); refreshAll(); }, true);
+    };
+    var list=S('owb-cf-list');
+    if(list){
+      list.onclick=function(e){
+        var t=e.target;
+        if(!t||!t.dataset) return;
+        if(t.dataset.cfbind){
+          var from=t.dataset.cfbind, cur=scopeTenant();
+          if(!cur){ toast('当前门户还没识别到客户名，稍后再试'); return; }
+          var mp=cfMap(), nm={}; for(var mk in mp){ if(Object.prototype.hasOwnProperty.call(mp,mk)) nm[mk]=mp[mk]; }
+          nm[from]=cur; cfSetCfg('map',nm);
+          /* 已写入的反馈记录也改归当前客户，避免被作用域过滤 */
+          var cache=storeGet(KEY_CF,null), day=viewDay()||todayStr();
+          (cache&&cache.items||[]).forEach(function(it){
+            if(cfDayOf(it)!==day) return;
+            if(String(cfCustOf(it)||cfGroupBrand(it.group_name))!==from) return;
+            var rid='cf_'+it.id;
+            (state.records||[]).forEach(function(r){ if(r&&r.id===rid){ r.tenant=cur; r.customer=from||cur; } });
+          });
+          try{ storeSet(KEY_R,state.records); }catch(e){}
+          cfApplyToDay(); renderRecords(); renderWorklog(); refreshAll();
+          toast('已把「'+from+'」归到当前客户「'+cur+'」');
+        }else if(t.dataset.cfhide){
+          var id=t.dataset.cfhide, c=cfCfg(), hs=(c.hidden||[]).slice();
+          if(hs.indexOf(id)<0) hs.push(id);
+          cfSetCfg('hidden',hs);
+          state.records=(state.records||[]).filter(function(r){ return !r || r.id!=='cf_'+id; });
+          try{ storeSet(KEY_R,state.records); }catch(e){}
+          try{ capHoursByCustomer(); }catch(e){}
+          renderRecords(); renderWorklog(); refreshAll();
+          toast('已忽略这条客户反馈，不再计入日报与工时');
+        }
+      };
+    }
+  }
+  function cfgAllText(){ return cfCfg().allCustomers?'已纳入全部客户的群反馈':'仅统计当前门户匹配的客户反馈'; }
+
   /* ============ 数据模型 ============ */
   var KEY_R='records_v1', KEY_RP='report_v1';
   function defReport(){
@@ -4879,6 +5203,12 @@ OWB_CHANGELOG_END */
   .owb-tkst.warn{background:#fff7ed;color:#b45309}
   .owb-tkst.ok{background:#ecfdf5;color:#047857}
   .owb-tkfoot{font-size:10.5px;color:#94a3b8;padding-top:6px;border-top:1px dashed #eaeef5;margin-top:2px}
+  /* 客户群反馈卡片 */
+  .owb-cf{flex-shrink:0;padding:10px 14px;border-top:1px solid #eef1f6;background:#fcfaff}
+  .owb-cf .owb-mon-h{display:flex;align-items:center;gap:7px;font-size:12px;color:#334155}
+  .owb-cf .owb-switch input:checked+span{background:#7c3aed}
+  .owb-cf-list{margin-top:6px;max-height:188px;overflow:auto}
+  .owb-cf .owb-mini.cf-bind,.owb-cf .owb-mini.cf-hide{font-size:10px;padding:2px 6px}
   .owb-cat{font-size:9.5px;color:#94a3b8}
   .owb-ops{margin-left:auto;display:flex;gap:3px}
   .owb-ops button{border:none;background:none;color:#94a3b8;font-size:11px;cursor:pointer;padding:2px 6px;border-radius:5px}
@@ -5230,6 +5560,21 @@ OWB_CHANGELOG_END */
               <button class="owb-mini" id="owb-tk-me-save">保存</button>
             </div>
             <div class="owb-tk-list" id="owb-tk-list"></div>
+          </div>
+          <div class="owb-cf" id="owb-cf">
+            <div class="owb-mon-h">
+              <span class="owb-dot" id="owb-cf-dot"></span><b>客户群反馈</b>
+              <span class="owb-mon-state" id="owb-cf-state">未同步</span>
+              <span style="flex:1"></span>
+              <label class="owb-switch" title="自动把客户群反馈统计进日报与工时"><input type="checkbox" id="owb-cf-on" checked><span></span></label>
+            </div>
+            <div class="owb-mon-body" id="owb-cf-body">从「消息接收服务」按客户消息时间拉取客户群反馈的问题，自动计入当日登记、工时文本与日报问题统计；同一条反馈只统计一次，处理状态随接口同步。</div>
+            <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap">
+              <button class="owb-mini" id="owb-cf-sync">同步客户反馈</button>
+              <button class="owb-mini" id="owb-cf-all" title="群名/客户名对不上当前门户时，可一键纳入全部客户的反馈">纳入全部客户</button>
+              <button class="owb-mini" id="owb-cf-cfg" title="修改消息接收服务地址与 sharecode">接口设置</button>
+            </div>
+            <div class="owb-cf-list" id="owb-cf-list"></div>
           </div>
           <div class="owb-sec-h"><div><b>页面运行统计</b><br><span>从「计划中心」表格自动抓取</span></div><button class="owb-mini" id="owb-scrape2">↻ 重新抓取</button></div>
           <div id="owb-scrape-info" style="padding:16px;color:#94a3b8;text-align:center;line-height:2;overflow:auto">点右上角「↻ 重新抓取」<br>直读「计划中心 · 运行记录」接口里取数执行 / 数据入库的状态<br>（不翻页、不点击页面，全天一次取全）</div>
@@ -6464,7 +6809,7 @@ OWB_CHANGELOG_END */
   try{
     var ttChanged=false;
     state.records.forEach(function(r){
-      if(!r || r.kind==='ticket' || r.taskTypeManual) return;
+      if(!r || r.kind==='ticket' || r.kind==='feedback' || r.taskTypeManual) return;
       var t=detectTaskType(r);
       if(r.taskType!==t){ r.taskType=t; ttChanged=true; }
     });
@@ -6533,14 +6878,15 @@ OWB_CHANGELOG_END */
       empty.style.display='none';
       list.innerHTML=rs.slice().reverse().map(function(r){
         var risk=riskLine(r);
-        var isTk=r.kind==='ticket';
+        var isTk=r.kind==='ticket', isFb=r.kind==='feedback';
         return '<div class="owb-card" data-id="'+esc(r.id)+'" data-jobuuid="'+esc(r.jobUuid||'')+'" data-created="'+esc(r.createdAt||'')+'">'+
           '<div class="owb-card-top"><span class="owb-cust">'+esc(r.customer||'未命名')+'</span>'+
-          (isTk?'<span class="owb-badge" style="background:#eef2ff;color:#4338ca">工单</span>'
+          (isFb?'<span class="owb-badge" style="background:#f5f3ff;color:#6d28d9">客户反馈</span>'
+               :isTk?'<span class="owb-badge" style="background:#eef2ff;color:#4338ca">工单</span>'
                :'<span class="owb-badge">'+esc(r.worktype||'运维')+'</span>')+
           (r.auto?'<span class="owb-badge" style="background:#fef2f2;color:#b91c1c">自动</span>'
-                :(isTk?'<span class="owb-badge" style="background:#f0fdf4;color:#15803d">人工</span>':''))+
-          (isTk?'':taskTypeBadge(taskTypeOf(r)))+
+                :isFb?'':(isTk?'<span class="owb-badge" style="background:#f0fdf4;color:#15803d">人工</span>':''))+
+          ((isTk||isFb)?'':taskTypeBadge(taskTypeOf(r)))+
           (isTk
             ? (r.ticketStatus?'<span class="owb-badge" style="background:#eef2ff;color:#4338ca">'+esc(r.ticketStatus)+'</span>':'')
             : (r.ticket?'<span class="owb-badge" style="background:#eef2ff;color:#4338ca" title="'+esc(r.ticket)+'">工单'+(r.ticketStatus?(' · '+esc(r.ticketStatus)):'')+'</span>':''))+
@@ -6568,7 +6914,8 @@ OWB_CHANGELOG_END */
         f+=filterChip('','全部',st.total);
         f+=filterChip('done','已解决',st.done,'d')+filterChip('open','未解决',st.open,'o');
         f+='<span class="owb-fsep"></span>';
-        f+=filterChip('ticket','工单',st.tk)+filterChip('ops','运维',st.ops);
+        f+=filterChip('ticket','工单',st.tk)+filterChip('ops','运维',st.ops)
+          +filterChip('feedback','客户反馈',st.fb);
         f+=filterChip('tt:日常任务','日常',st.tt['日常任务'])+filterChip('tt:实时任务','实时',st.tt['实时任务'])
           +filterChip('tt:回溯任务','回溯',st.tt['回溯任务']);
         f+='<span class="owb-fsep"></span>';
@@ -6585,7 +6932,7 @@ OWB_CHANGELOG_END */
 
   /* ============ 工时文本 ============ */
   /* 记录归两大类：工单（工单中心里我创建的人工工单） / 运维（运行记录自动监测报错） */
-  function kindOf(r){ return (r && r.kind==='ticket') ? '工单' : '运维'; }
+  function kindOf(r){ return (r && r.kind==='ticket') ? '工单' : (r && r.kind==='feedback') ? '客户反馈' : '运维'; }
 
   /* ---------- 文案整理：把「机器拼出来的字符串」写成一句人话 ---------- */
   /* 失败原因：只取「原因」本身。
@@ -6647,6 +6994,10 @@ OWB_CHANGELOG_END */
   function contentText(r){
     if(!r) return '';
     var c=String(r.content||'');
+    if(r.kind==='feedback'){
+      var fb=r.feedback||{}, grp=cfGroupBrand(fb.group_name)||r.taskName||'客户群';
+      return '客户群反馈：处理「'+grp+'」客户反馈的问题，'+contentTail(r.status, errBriefForContent(r));
+    }
     if(r.auto && (r.taskName||c)){
       var nm=r.taskName||'', shop=r.taskShop||'';
       if(!nm){
@@ -6660,6 +7011,10 @@ OWB_CHANGELOG_END */
   /* 从报错里提取一句核心原因（给工作内容话术用）：优先真实 errMessage，其次风险文本的第一句 */
   function errBriefForContent(r){
     if(!r) return '';
+    if(r.kind==='feedback'){
+      var ft=String(r.risk||'').replace(/具体报错[\s\S]*/,'').split(/[；;]/)[0].trim();
+      return ft.slice(0,60);
+    }
     var why=errReason(r.err)||'';
     if(!why) why=String(r.risk||'').replace(/具体报错[\s\S]*/,'').trim();
     why=String(why).replace(/^\(\s*['"]?成功['"]?\s*,\s*[\s\S]*/,'').trim(); /* 成功块不当原因 */
@@ -6698,6 +7053,7 @@ OWB_CHANGELOG_END */
      现在只留原因一句话；连原因都没抓到才说「报错原因未返回」。 */
   function riskLine(r){
     if(!r) return '';
+    if(r.kind==='feedback') return String(r.risk||'').trim();
     var why=errReason(r.err);
     /* ★成功文案不是问题：若报错只有「登录成功」这类成功块，不当问题统计 */
     if(why && /成功/.test(why) && !/失败|异常|错误|超时|风控|滑块|失效/.test(why)) why='';
@@ -6741,7 +7097,8 @@ OWB_CHANGELOG_END */
       order.sort(function(a,b){
         var A=g[a],B=g[b];
         if(A.cust!==B.cust) return 0;
-        var ka=(A.kind==='工单'?0:1+TASK_TYPES.indexOf(A.tt)), kb=(B.kind==='工单'?0:1+TASK_TYPES.indexOf(B.tt));
+        var ka=(A.kind==='工单'?0:(A.kind==='客户反馈'?99:1+TASK_TYPES.indexOf(A.tt))),
+            kb=(B.kind==='工单'?0:(B.kind==='客户反馈'?99:1+TASK_TYPES.indexOf(B.tt)));
         return ka-kb;
       });
       return order.map(function(k){
@@ -6797,7 +7154,7 @@ OWB_CHANGELOG_END */
       if(top.hours>topCap+0.001) capTxt+='（'+top.name+' 手填已超）';
     }
     S('owb-wl-meta').textContent=(viewDay()||'全部日期')+' · '+rs.length+' 条 · 合计 '+fmtHours(total)+' 小时'
-      +'（工单 '+st.tk+' / 运维 '+st.ops+'：'+taskTypeBreak(st)+'）'
+      +'（工单 '+st.tk+' / 运维 '+st.ops+'：'+taskTypeBreak(st)+' / 客户反馈 '+st.fb+'）'
       +' · 已解决 '+st.done+' / 未解决 '+st.open+capTxt;
   }
 
@@ -7688,6 +8045,13 @@ OWB_CHANGELOG_END */
     var todos=[], issues=[];
     (rs||[]).forEach(function(r){
       var st=r.status||'处理中';
+      if(r.kind==='feedback'){
+        var fbr=r.feedback||{}, fbName=(cfGroupBrand(fbr.group_name)||r.taskName||'客户群')
+          +(fbr.sender_name?(' · '+fbr.sender_name):'');
+        issues.push({category:'客户反馈',name:shortName(fbName),reason:riskLine(r),
+                     tagStatus:toTag(st),kind:'feedback',taskType:''});
+        return;
+      }
       if(st==='待客户反馈') todos.push({shop:r.customer||'',content:(r.risk||r.content||'')});
       else{
         var reason=[]; var rl=riskLine(r); if(rl) reason.push(rl);
@@ -7715,6 +8079,8 @@ OWB_CHANGELOG_END */
 
   function generateWith(d){
     d=d||{ok:false};
+    /* ★生成前把当天客户群反馈同步进登记：与运行失败、工单一起进日报问题统计与工时 */
+    try{ cfApplyToDay(); }catch(e){}
     /* 只生成当前门户的工时/日报；别的门户的记录不参与；日历切到某天时只出那天的 */
     var rs=dayScoped();
     /* 生成前再兜一次客户 2 小时上限，保证工时文本/日报里的数字不超 */
@@ -7826,7 +8192,9 @@ OWB_CHANGELOG_END */
       todoHtml='<div class="rp-card rp-clear"><div class="hd"><div class="rp-clear-icon">✅</div><div><h3>今日运维正常，无须您介入</h3><p>所有运行风险已由售后团队闭环处理。</p></div></div></div>';
     }
     var issueHtml=(r.issues||[]).map(function(it){
-      var kc=it.kind==='ticket'
+      var kc=it.kind==='feedback'
+        ? '<span class="rp-icat" style="background:#f5f3ff;color:#6d28d9">客户反馈</span>'
+        : it.kind==='ticket'
         ? '<span class="rp-icat" style="background:#eef2ff;color:#4338ca">工单</span>'
         : '<span class="rp-icat" style="background:#ecfdf5;color:#047857">运维</span>'
           +(it.taskType?'<span class="rp-icat" style="background:#f1f5f9;color:#475569">'+esc(it.taskType)+'</span>':'');
@@ -7836,7 +8204,8 @@ OWB_CHANGELOG_END */
     var quote=r.emotional?'<div class="rp-quote"><p><span class="q1">“</span>'+esc(r.emotional)+'<span class="q2">”</span></p></div>':'';
 
     var tkn=(r.issues||[]).filter(function(x){ return x.kind==='ticket'; }).length;
-    var opn=(r.issues||[]).length-tkn;
+    var fbn=(r.issues||[]).filter(function(x){ return x.kind==='feedback'; }).length;
+    var opn=(r.issues||[]).length-tkn-fbn;
     S('owb-preview').innerHTML=
       '<div class="rp-header'+(warn?' warn':'')+'"><div class="rp-glow"></div><div class="rp-hi">'+
         '<div class="rp-hm"><h1><span class="rp-shield">🛡</span>实在智能电商取数宝 · 运维日报</h1>'+
@@ -7860,7 +8229,7 @@ OWB_CHANGELOG_END */
           '<div class="rp-gb"><div class="rp-gitem"><div class="lb">当日巡检</div><div class="val">✓ 已完成核查</div></div>'+
           '<div class="rp-gitem split"><div class="lb">故障响应速度</div><div class="val">⚡ '+esc(r.response)+'</div></div></div></div>'+
         todoHtml+
-        '<div class="rp-card rp-iss"><div class="rp-ish"><h3>处理记录（工单 / 运维）</h3><span class="cnt">工单 '+tkn+' · 运维 '+opn+'</span></div>'+
+        '<div class="rp-card rp-iss"><div class="rp-ish"><h3>处理记录（工单 / 运维 / 客户反馈）</h3><span class="cnt">工单 '+tkn+' · 运维 '+opn+' · 客户反馈 '+fbn+'</span></div>'+
           '<div class="rp-issum">已解决 <b class="ok">'+rcnt+'</b> 条 · 未解决 <b class="open">'+ocnt+'</b> 条'
             +(r.openBreak?'<span>（'+esc(r.openBreak)+'）</span>':'')+'</div><div>'+
           (issueHtml||'<div class="rp-irow" style="color:#94a3b8">暂无处理记录</div>')+'</div>'+
@@ -7971,7 +8340,8 @@ OWB_CHANGELOG_END */
     L.push(''); L.push('处理记录（'+r.issues.length+' 条）：已解决 '+rcnt+' 条，未解决 '+ocnt+' 条'
       +(r.openBreak?('（'+r.openBreak+'）'):''));
     var tkIss=(r.issues||[]).filter(function(x){ return x.kind==='ticket'; });
-    var opIss=(r.issues||[]).filter(function(x){ return x.kind!=='ticket'; });
+    var fbIss=(r.issues||[]).filter(function(x){ return x.kind==='feedback'; });
+    var opIss=(r.issues||[]).filter(function(x){ return x.kind!=='ticket' && x.kind!=='feedback'; });
     L.push('一、工单（我创建的人工工单 '+tkIss.length+' 条）');
     if(tkIss.length) tkIss.forEach(function(it){L.push('  · ['+it.category+'] '+it.name+' — '+stLabel(it.tagStatus)+'；'+it.reason);});
     else L.push('  · 当天没有自己创建的人工工单');
@@ -7985,6 +8355,9 @@ OWB_CHANGELOG_END */
       });
     }
     else L.push('  · 运行记录无异常');
+    L.push('三、客户群反馈问题（'+fbIss.length+' 条）');
+    if(fbIss.length) fbIss.forEach(function(it){L.push('  · '+it.name+' — '+stLabel(it.tagStatus)+'；'+it.reason);});
+    else L.push('  · 客户群当天无反馈问题');
     if(r.emotional){L.push('');L.push('“'+r.emotional+'”');}
     L.push(''); L.push('汇报人：'+r.reporter+'　'+r.endDate+' '+r.reportTime);
     return L.join('\n');
@@ -8385,10 +8758,19 @@ OWB_CHANGELOG_END */
       rd.readAsText(f); this.value='';
     };
 
+    /* 客户群反馈卡片事件 */
+    try{ cfBind(); }catch(e){}
+
     // 油猴菜单
     if(typeof GM_registerMenuCommand==='function' && !window.__OWB_MENU_REG){
       window.__OWB_MENU_REG=1;
       GM_registerMenuCommand('打开/关闭 运维日报工作台', function(){ togglePage(); });
+      GM_registerMenuCommand('同步客户群反馈（统计进日报/工时）', function(){
+        cfFetch(function(res){
+          if(res&&res.ok){ try{ renderRecords(); renderWorklog(); refreshAll(); }catch(e){} toast('客户群反馈已同步：共 '+res.count+' 条'); }
+        }, true);
+      });
+      GM_registerMenuCommand('客户群反馈接口设置', function(){ var b=S('owb-cf-cfg'); if(b) b.click(); });
       GM_registerMenuCommand('检查脚本更新', function(){ checkUpdate(true); });
       GM_registerMenuCommand('诊断更新检查（复制结果发我）', function(){ diagnoseUpdate(); });
       GM_registerMenuCommand('诊断某条任务的报错抓取（发我结果）', function(){
@@ -8632,9 +9014,11 @@ OWB_CHANGELOG_END */
 
   /* ============ 启动 ============ */
   function refreshAll(){
+    try{ cfApplyToDay(); }catch(e){}
     try{ renderRecords(); renderWorklog(); fillReportForm(); renderPreview(); }catch(e){}
     try{ renderBanner(state.lastScrape); renderScrapeInfo(state.lastScrape||null); }catch(e){}
     try{ renderTickets(); }catch(e){}
+    try{ renderFeedback(); }catch(e){}
     try{ renderPortalBar(); }catch(e){}
   }
   function remountIfLost(){
@@ -8684,6 +9068,8 @@ OWB_CHANGELOG_END */
   try{ var __tk0=tkScopeItems(); if(__tk0.length){ autoRegisterTickets(__tk0); } }catch(e){}
   /* 工单也占客户额度：进来先按 2 小时上限压一次，避免叠加后超标 */
   try{ capHoursByCustomer(); }catch(e){}
+  /* 客户群反馈：打开工作台自动同步一次（5 分钟缓存，同一时刻只发一个请求） */
+  try{ cfFetch(); }catch(e){}
   refreshAll();
   try{ renderPortalBar(); }catch(e){}
   /* 实时监测：默认开启，定时全量巡检；发现失败自动登记、恢复自动结案 */
