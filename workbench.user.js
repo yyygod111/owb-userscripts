@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.114
+// @version      1.14.115
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号；同时统计客户群反馈问题
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -31,6 +31,15 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.115": {
+    "date": "2026-12-24",
+    "summary": "修复报错明细重复 3 条、部分任务拉不到报错，并大幅降低脚本对页面的卡顿（轮询降频、缓存瘦身、巡检请求收敛）。",
+    "items": [
+      {"tag":"修复","title":"同一店铺报错只显示一条","desc":"报错明细缓存以前是 concat 追加且同一 work 可能被重复查询，同一店铺同一连接器同一原因会显示 2~3 条。现在按「店铺+连接器+原因+日期」统一去重：请求过的 workUuid 不再重复查，缓存合并、记录保存、卡片展示三层都去重（老数据也一样）。"},
+      {"tag":"修复","title":"拉不到报错不再卡 5 分钟","desc":"超时/空结果以前也按 5 分钟缓存，导致卡片一直显示「接口未返回具体报错」。现在空结果只缓存 45 秒、超时放宽到 25 秒、请求补上门户 menuCode；「上传失败」这类没有失败码但 errMessage 写明失败原因的块也会被识别为真实报错，取不到明细但有原始报错时直接显示原文。"},
+      {"tag":"优化","title":"页面不再卡顿","desc":"入口高亮样式同步（数百次 getComputedStyle/布局读取）从每秒一次降到每 5 秒一次；整页 DOM 监听改为廉价检查+节流；客户群反馈 1.2MB 缓存改为常驻内存+瘦身到约 150KB（不再每次渲染反复解析/写入）；门户探测 8 秒降到 15 秒，顶部条/反馈列表有变化才重绘；巡检最多同时补 3 条报错、历史日期请求缓存 3 分钟、历史补报错限 4 条×7 天；接口巡检不再顺带全页扫 DOM。"}
+    ]
+  },
   "1.14.114": {
     "date": "2026-12-23",
     "summary": "客户反馈与运维问题共用同一个当日总时长上限：按客户名归一化归并分配组，不再各分一次 2 小时。",
@@ -769,8 +778,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.114';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.114'; }
+      return v?String(v):'1.14.115';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.115'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -1377,7 +1386,7 @@ OWB_CHANGELOG_END */
       clearInterval(INSTALL_WATCH_T); INSTALL_WATCH_T=0;
       toast('已检测到新版 v'+installed+'，正在刷新本页…');
       setTimeout(function(){ try{ location.reload(); }catch(e){} }, 400);
-    },1000);
+    },3000);   /* 每秒读共享存储太勤，改 3 秒 */
   }
   function checkUpdate(force){
     var list=updateSourceCandidates();
@@ -1975,7 +1984,10 @@ OWB_CHANGELOG_END */
     if(!need.length){ if(cb) cb(); return; }
 
     var pool=[], used={};
-    try{ pool=collectErrTexts(); }catch(e){ pool=[]; }
+    /* 全是接口直读行（有 jobUuid）时不需要扫整个页面 DOM 的报错文本，省掉每分钟一次全页扫描 */
+    var anyDomRow=false;
+    for(var di=0;di<need.length;di++){ if(need[di] && !need[di].api){ anyDomRow=true; break; } }
+    if(anyDomRow){ try{ pool=collectErrTexts(); }catch(e){ pool=[]; } }
 
     /* 第一轮：完全不动页面，能拿到就先拿 */
     need.forEach(function(row){
@@ -2003,7 +2015,8 @@ OWB_CHANGELOG_END */
 
     /* 接口直读的行没有页面 DOM，也不该去 hover/点击你的表格——
        改走门户自己的「运行详情 → 运行结果」接口，按天把失败原因读出来 */
-    var apiRows=need.filter(function(r){ return !r.err && r.api && r.jobUuid; });
+    /* 每轮巡检最多补 3 条接口行：以前最多 8 条串行多请求，页面卡、接口也慢 */
+    var apiRows=need.filter(function(r){ return !r.err && r.api && r.jobUuid; }).slice(0,3);
     var todo=need.filter(function(r){ return !r.err && !r.api; });
     function afterApi(){
       if(!apiRows.length){ wrap(); return; }
@@ -2083,7 +2096,7 @@ OWB_CHANGELOG_END */
   }
 
   /* 给历史登记（当时没抓到报错、今天已不在运行记录列表里的）按 jobUuid 补一次报错 */
-  var LAST_ERR_BACKFILL=0, ERR_BACKFILL_TTL=2*60*1000;
+  var LAST_ERR_BACKFILL=0, ERR_BACKFILL_TTL=5*60*1000;
   function dayOf(ts){
     if(!ts) return '';
     try{ var d=new Date(ts); if(isNaN(d.getTime())) return ''; return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0'); }catch(e){ return ''; }
@@ -2098,15 +2111,15 @@ OWB_CHANGELOG_END */
         if(!r.jobUuid && !r.taskName) return false;
         /* 没报错文本的 → 补报错；有报错但没结构化明细的 → 补明细（折叠卡片要用） */
         return !r.err || !(r.errItems && r.errItems.length);
-      }).slice(0,10);
+      }).slice(0,4);   /* 每轮最多补 4 条历史记录，避免一次串行几十个请求 */
       if(!todo.length){ if(cb) cb(); return; }
       var chain=Promise.resolve(), changed=false;
       todo.forEach(function(r){
         chain=chain.then(function(){
           var days=[];
-          function add(d){ d=String(d||'').slice(0,10); if(d && days.indexOf(d)<0) days.push(d); }
+          function add(d){ d=String(d||'').slice(0,10); if(d && days.indexOf(d)<0 && days.length<10) days.push(d); }
           add(r.tabDay); add(r.runDay); add(dayOf(r.createdAt)); add(dayOf(r.firstFailAt)); add(dayOf(r.lastFailAt)); add(todayStr());
-          backDays(30).forEach(add);
+          backDays(7).forEach(add);   /* 最近 7 天兜底即可，以前 30 天串行请求太多 */
           var start=String(r.lastFailAt||r.createdAt||'');
           function fetchErr(jid){
             if(!jid) return Promise.resolve('');
@@ -2884,6 +2897,7 @@ OWB_CHANGELOG_END */
     if(!label) label=matchRunStatus(ftxt)||'运行中';
     return {ftxt:ftxt, stxt:stxt, label:label};
   }
+  var PAST_HIST_CACHE={}, PAST_HIST_TTL=3*60*1000;
   function jobApiScan(cb){
     var c=jobCtx();
     if(!c.tok || !c.code){ if(cb) cb(null); return; }
@@ -2946,11 +2960,16 @@ OWB_CHANGELOG_END */
           }); })(p);
         }
         return chain.then(function(rows){
-          /* 补拉历史日：只用来判断那天的失败是否已恢复，不计入今日统计 */
+          /* 补拉历史日：只用来判断那天的失败是否已恢复，不计入今日统计。
+             历史日结果 3 分钟内复用：以前每分钟巡检都对最多 10 个历史日重新 POST，网络和页面都重。 */
           var hp=Promise.resolve([]);
           pastDays.forEach(function(hd){
             hp=hp.then(function(acc){
-              return req(1,true,hd).then(function(hb){
+              var hck=String(c.code||'')+'|'+hd, hc=PAST_HIST_CACHE[hck];
+              var hreq=(hc && Date.now()-hc.at<PAST_HIST_TTL)
+                ? Promise.resolve(hc.biz)
+                : req(1,true,hd).then(function(hb){ PAST_HIST_CACHE[hck]={at:Date.now(),biz:hb}; return hb; });
+              return hreq.then(function(hb){
                 (hb.records||[]).forEach(function(r){
                   var c2=jobStatusText(r), j2=judgeCols(c2.ftxt,c2.stxt);
                   var nm2=String(r.jobName||''), sp2=String(r.storeName||'');
@@ -3008,9 +3027,28 @@ OWB_CHANGELOG_END */
   /* ===== 运行详情 → 运行结果：拿按天/按连接器的具体报错 =====
      范围日期任务（例如业务日期 09-21~09-30）主表里只给失败数，
      真正的原因在 work/result/new 的逐条明细里：前面几天成功、后面几天失败也能取到。 */
-  var ERR_API_CACHE={}, ERR_API_TTL=5*60*1000, ERR_ITEMS_CACHE={};
+  var ERR_API_CACHE={}, ERR_API_TTL=5*60*1000, ERR_ITEMS_CACHE={}, ERR_EMPTY_TTL=45000;
+  /* ★报错明细统一去重键：同店铺+同连接器+同原因+同日期只留一条。
+     以前 ERR_ITEMS_CACHE 每次追加 concat 且 workUuid 可能被重复查询，同一问题会重复 2~3 条。 */
+  function errItemKey(x){
+    return String((x&&x.shop)||'')+'|'+String((x&&x.app)||'')+'|'+
+      String((x&&x.why)||'').replace(/\s+/g,' ').trim()+'|'+String((x&&x.day)||'');
+  }
+  function dedupeErrItems(list){
+    var seen={}, out=[];
+    (list||[]).forEach(function(x){
+      if(!x) return;
+      var k=errItemKey(x);
+      if(seen[k]) return;
+      seen[k]=1; out.push(x);
+    });
+    return out;
+  }
+  function mergeErrItems(a, b){
+    return dedupeErrItems((a||[]).concat(b||[]));
+  }
   function errItemsFor(jobUuid, start){
-    try{ return (ERR_ITEMS_CACHE[String(jobUuid||'')+'|'+String(start||'')]||[]).slice(0,40); }catch(e){ return []; }
+    try{ return dedupeErrItems(ERR_ITEMS_CACHE[String(jobUuid||'')+'|'+String(start||'')]||[]).slice(0,40); }catch(e){ return []; }
   }
   /* ★把 work/result/new 的原始明细拆成「店铺 × 连接器 → 具体报错」结构化列表，
      供登记卡片折叠展开看细节（err 聚合字符串仍保留给日报/工时/钉钉）。 */
@@ -3027,7 +3065,10 @@ OWB_CHANGELOG_END */
          哪怕文案里有「登录成功」等字样也不能算报错（这是之前把成功拉进登记的根因）。 */
       var codeBad=ec && ec!=='0000' && ec!=='0' && ec!=='null' && ec!=='None' && ec!=='成功';
       var statusBad=(fc==='3'||fc==='失败') || (db==='3'||db==='失败');
-      var bad=codeBad || statusBad;
+      /* 上传失败等块没有失败码/失败状态，但 errMessage 写明失败原因：同样算真实报错 */
+      var softMsg=msg||imsg||dmsg||'';
+      var softBad=!!softMsg && /失败|错误|异常|超时|无权限|未找到|不存在|不允许|拒绝|中断|崩溃|失效/.test(softMsg) && !/成功/.test(softMsg);
+      var bad=codeBad || statusBad || softBad;
       if(!bad) return;
       var why=msg||imsg||dmsg||(codeBad?('错误码 '+ec):'');
       /* 保险：原因文案明显是「成功」且没有失败码/失败状态 → 跳过 */
@@ -3059,7 +3100,10 @@ OWB_CHANGELOG_END */
          哪怕文案里有「登录成功」等字样也不能算报错（这是之前把成功拉进登记的根因）。 */
       var codeBad=ec && ec!=='0000' && ec!=='0' && ec!=='null' && ec!=='None' && ec!=='成功';
       var statusBad=(fc==='3'||fc==='失败') || (db==='3'||db==='失败');
-      var bad=codeBad || statusBad;
+      /* 上传失败等块没有失败码/失败状态，但 errMessage 写明失败原因：同样算真实报错 */
+      var softMsg=msg||imsg||dmsg||'';
+      var softBad=!!softMsg && /失败|错误|异常|超时|无权限|未找到|不存在|不允许|拒绝|中断|崩溃|失效/.test(softMsg) && !/成功/.test(softMsg);
+      var bad=codeBad || statusBad || softBad;
       if(!bad) return;
       var why=msg||imsg||dmsg||(codeBad?('错误码 '+ec):'');
       /* 保险：原因文案明显是「成功」且没有失败码/失败状态 → 跳过 */
@@ -3092,22 +3136,24 @@ OWB_CHANGELOG_END */
     var key=String(row.jobUuid||'')+'|'+String(row.start||'');
     if(!row.jobUuid) return Promise.resolve('');
     var c=ERR_API_CACHE[key];
-    if(c && Date.now()-c.at<ERR_API_TTL) return Promise.resolve(c.txt||'');
-    var tok=jobCtx().tok;
+    /* 空结果只缓存 45 秒：以前超时/失败也按 5 分钟缓存空字符串，导致这段时间一直显示「接口未返回具体报错」 */
+    if(c && (Date.now()-c.at < (c.txt?ERR_API_TTL:ERR_EMPTY_TTL))) return Promise.resolve(c.txt||'');
+    var jctx=jobCtx(), tok=jctx.tok, code=jctx.code||'';
     if(!tok) return Promise.resolve('');
     var org=(location.origin && location.origin!=='null')?location.origin:'https://dep.ai-indeed.com';
     var H={'Content-Type':'application/json','auth_token':'Bearer '+tok};
+    if(code) H['menuCode']=code;
     function post(path,body){
       return pageFetch(org+path,{method:'POST',credentials:'include',headers:H,body:JSON.stringify(body)})
         .then(function(r){ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); })
         .then(function(j){ if(!j || String(j.code)!=='10000') throw new Error((j&&j.msg)||'接口异常'); return j.bizData; });
     }
-    /* 日期优先用行所属日期（tabDay/histDay/runDay），不只查今天 */
+    /* 日期优先用行所属日期（tabDay/histDay/runDay），不只查今天；最多查 10 天，避免串行请求爆炸 */
     var days=[];
     var d0=row.days||[row.tabDay,row.histDay,row.runDay];
-    d0.forEach(function(d){ d=String(d||'').slice(0,10); if(d && days.indexOf(d)<0) days.push(d); });
+    d0.forEach(function(d){ d=String(d||'').slice(0,10); if(d && days.indexOf(d)<0 && days.length<10) days.push(d); });
     if(!days.length) days=[todayStr()];
-    var result='';
+    var result='', doneWorks={};
     var chain=Promise.resolve();
     /* 逐个日期 → 运行详情里的每条运行记录(不同 exeOrderUuid) → 每个 work → work/result/new，
        直到拿到非空报错（同一任务有多条运行记录，第一条可能已重试成功没有报错块）。 */
@@ -3127,13 +3173,15 @@ OWB_CHANGELOG_END */
               if(wu && direct.indexOf(wu)<0) direct.push(wu);
             });
             function tryWork(wu){
-              if(!wu || result) return Promise.resolve();
+              wu=String(wu||'').trim();
+              if(!wu || result || doneWorks[wu]) return Promise.resolve();
+              doneWorks[wu]=1;
               return post('/frameWorkPortal/opt/qymall/1.0.0/work/result/new',{isProcess:'N',status:0,pageNo:1,pageSize:500,workUuid:wu})
                 .then(function(b2){
                   if(result) return;
                   var list=(((b2&&b2.output)||{}).result)||(b2&&b2.result)||[];
                   var its=buildErrItems(list);
-                  if(its.length){ try{ ERR_ITEMS_CACHE[key]=(ERR_ITEMS_CACHE[key]||[]).concat(its); }catch(e){} }
+                  if(its.length){ try{ ERR_ITEMS_CACHE[key]=mergeErrItems(ERR_ITEMS_CACHE[key],its); }catch(e){} }
                   var txt=buildErrFromDetails(list);
                   if(txt) result=txt;
                 }).catch(function(){});
@@ -3160,12 +3208,16 @@ OWB_CHANGELOG_END */
           }).catch(function(){});
       });
     });
-    var timer=new Promise(function(_,rej){ setTimeout(function(){ rej(new Error('报错明细超时')); },15000); });
+    var timer=new Promise(function(_,rej){ setTimeout(function(){ rej(new Error('报错明细超时')); },25000); });
+    function saveErrCache(){
+      /* 有报错文本才缓存 5 分钟；空/超时结果只缓存 45 秒，避免「一直说没拉到」卡 5 分钟 */
+      ERR_API_CACHE[key]={at:result?Date.now():(Date.now()-(ERR_API_TTL-ERR_EMPTY_TTL)),txt:result||''};
+    }
     return Promise.race([chain, timer]).then(function(){
-      ERR_API_CACHE[key]={at:Date.now(),txt:result||''};
+      saveErrCache();
       return result||'';
     }).catch(function(){
-      ERR_API_CACHE[key]={at:Date.now(),txt:result||''};
+      saveErrCache();
       return result||'';
     });
   }
@@ -3784,11 +3836,12 @@ OWB_CHANGELOG_END */
     portalBusy=false;
     if(t && !tnSame(t, scopeTenant())) portalApply(t, op);
     else try{ renderPortalBar(); }catch(e){}
-    try{ tkMenuFix(); }catch(e){}
+    /* 全页 a[href] 遍历降到 1 分钟一次 */
+    try{ if(Date.now()-(portalProbe._tkAt||0)>60000){ portalProbe._tkAt=Date.now(); tkMenuFix(); } }catch(e){}
   }
   function startPortalWatch(){
     if(portalTimer) clearInterval(portalTimer);
-    portalTimer=setInterval(function(){ if(!document.hidden) portalProbe(); }, 8000);
+    portalTimer=setInterval(function(){ if(!document.hidden) portalProbe(); }, 15000);
     setTimeout(portalProbe, 900);
     if(tkPullTimer) clearInterval(tkPullTimer);
     tkPullTimer=setInterval(function(){ if(!document.hidden) tkPullFromStore(); }, 15000);
@@ -4729,7 +4782,33 @@ OWB_CHANGELOG_END */
   var CF_DEF_BASE='https://message-receiver-api-88995.app.workbuddy.host';
   var CF_DEF_CODE='XL3RIHGITD';
   var CF_TTL=5*60*1000;
-  var CF_FETCHING=false, CF_WAITERS=[], CF_MAP_CACHE=null;
+  var CF_FETCHING=false, CF_WAITERS=[], CF_MAP_CACHE=null, CF_MEM=null, CF_FB_SIG='', CF_FAIL_AT=0;
+  /* ★接口缓存常驻内存：以前每次渲染/巡检都 storeGet(KEY_CF) 反序列化 1.2MB JSON，页面明显卡 */
+  function cfCache(){
+    if(CF_MEM) return CF_MEM;
+    var c=null;
+    try{ c=storeGet(KEY_CF,null); }catch(e){}
+    CF_MEM=(c&&Array.isArray(c.items))?c:{at:0,items:[],err:''};
+    /* 旧版缓存里还带着完整 payload（1.2MB）：首次读入时就地瘦身回写 */
+    if(CF_MEM.items && CF_MEM.items.length && CF_MEM.items[0] && CF_MEM.items[0].payload){
+      var slim=[];
+      CF_MEM.items.forEach(function(x){ var s=cfSlimItem(x); if(s) slim.push(s); });
+      CF_MEM.items=slim;
+      try{ storeSet(KEY_CF,CF_MEM); }catch(e2){}
+    }
+    return CF_MEM;
+  }
+  /* 只留用到的字段，637 条从 ~1.2MB 瘦到 ~150KB，读写存储不再卡顿 */
+  function cfSlimItem(it){
+    if(!it) return null;
+    function cut(s,n){ s=String(s==null?'':s); return s.length>n?s.slice(0,n):s; }
+    var bt=cfBeijingDt((it.payload&&it.payload.msg_time)||it.msg_time||it.created_at||'');
+    return { id:it.id, ticket_id:it.ticket_id||'', group_name:cut(it.group_name,120), customer:cut(it.customer,80),
+      sender_name:cut(it.sender_name,60), raw_question:cut(it.raw_question,500), problem_desc:cut(it.problem_desc,600),
+      problem_cause:cut(it.problem_cause,300), msg_time:it.msg_time||'', bt:bt, intent_type:it.intent_type||'',
+      status:it.status||'', close_type:it.close_type||'', root_cause:cut(it.root_cause,300),
+      solution:cut(it.solution,300), source_channel:it.source_channel||'', created_at:it.created_at||'' };
+  }
   function cfCfg(){
     var d={base:CF_DEF_BASE, sharecode:CF_DEF_CODE, allCustomers:false, auto:true, hidden:[], map:{}};
     try{ var m=storeGet(KEY_CF_CFG,null); if(m&&typeof m==='object'){ for(var k in d){ if(m[k]!==undefined) d[k]=m[k]; } } }catch(e){}
@@ -4777,9 +4856,11 @@ OWB_CHANGELOG_END */
       +' '+String(dt.getUTCHours()).padStart(2,'0')+':'+String(dt.getUTCMinutes()).padStart(2,'0');
   }
   function cfDayOf(it){
+    if(it && it.bt) return String(it.bt).slice(0,10);
     return cfBeijingDt((it&&it.payload&&it.payload.msg_time)||(it&&it.msg_time)||(it&&it.created_at)||'').slice(0,10);
   }
   function cfTimeOf(it){
+    if(it && it.bt) return String(it.bt).slice(11,16);
     return cfBeijingDt((it&&it.payload&&it.payload.msg_time)||(it&&it.msg_time)||'').slice(11,16);
   }
   /* 自动答疑 / 重复 / 误报不算问题，不进问题统计 */
@@ -4853,7 +4934,7 @@ OWB_CHANGELOG_END */
     return true;
   }
   function cfFetch(cb, force){
-    var cfg=cfCfg(), cache=storeGet(KEY_CF,null);
+    var cfg=cfCfg(), cache=cfCache();
     if(!force && cache && Array.isArray(cache.items) && cache.at && Date.now()-cache.at<CF_TTL){
       if(cb) cb({ok:true,items:cache.items,count:cache.items.length,cached:true}); return;
     }
@@ -4873,10 +4954,16 @@ OWB_CHANGELOG_END */
       return res.json();
     }).then(function(j){
       var items=(j&&Array.isArray(j.items))?j.items:[];
-      storeSet(KEY_CF,{at:Date.now(),items:items,err:''});
-      done({ok:true,items:items,count:items.length});
+      var slim=[];
+      items.forEach(function(x){ var s=cfSlimItem(x); if(s) slim.push(s); });
+      CF_MEM={at:Date.now(),items:slim,err:''};
+      try{ storeSet(KEY_CF,CF_MEM); }catch(e){}
+      done({ok:true,items:slim,count:slim.length});
     }).catch(function(e){
-      storeSet(KEY_CF,{at:(cache&&cache.at)||0,items:(cache&&cache.items)||[],err:String(e&&e.message||e)});
+      cache.err=String(e&&e.message||e);
+      CF_FAIL_AT=Date.now();
+      CF_MEM=cache;
+      try{ storeSet(KEY_CF,{at:(cache&&cache.at)||0,items:(cache&&cache.items)||[],err:cache.err}); }catch(e2){}
       toast('客户群反馈同步失败：'+String(e&&e.message||e));
       done({ok:false,err:String(e&&e.message||e)});
     });
@@ -4885,9 +4972,11 @@ OWB_CHANGELOG_END */
   function cfApplyToDay(cb){
     var cfg=cfCfg();
     if(cfg.auto===false){ try{ renderFeedback(); }catch(e){} if(cb) cb(0); return 0; }
-    var cache=storeGet(KEY_CF,null);
-    if(!cache || !Array.isArray(cache.items)){
-      cfFetch(function(){ cfApplyToDay(cb); }); return 0;
+    var cache=cfCache();
+    if(!cache || !cache.at || !Array.isArray(cache.items)){
+      /* 首次无缓存才主动拉；请求失败后 30 秒内不重复打接口 */
+      if(!CF_FETCHING && Date.now()-CF_FAIL_AT>30000) cfFetch(function(){ cfApplyToDay(cb); });
+      return 0;
     }
     if(cache.at && Date.now()-cache.at>CF_TTL && !CF_FETCHING) cfFetch();
     var day=viewDay()||todayStr(), ten=scopeTenant(), added=0;
@@ -4904,7 +4993,7 @@ OWB_CHANGELOG_END */
     return added;
   }
   function cfDayItems(){
-    var cfg=cfCfg(), cache=storeGet(KEY_CF,null), day=viewDay()||todayStr(), ten=scopeTenant();
+    var cfg=cfCfg(), cache=cfCache(), day=viewDay()||todayStr(), ten=scopeTenant();
     var items=(cache&&Array.isArray(cache.items))?cache.items:[];
     var hit=[], other=0;
     items.forEach(function(it){
@@ -4922,6 +5011,12 @@ OWB_CHANGELOG_END */
       return A-B;
     });
     var open=hit.filter(function(x){ return cfStatusOf(x)!=='已处理'; }).length;
+    /* 渲染签名：数据/筛选没变就不重写 DOM，避免每次刷工时/巡检都重建整个反馈列表 */
+    var fSig=[d.day,d.ten,hit.length,d.other,cfg.allCustomers?1:0,(cfg.hidden||[]).join(','),cfg.auto===false?0:1,
+      (d.cache&&d.cache.at)||0,(d.cache&&d.cache.items)?d.cache.items.length:0,(d.cache&&d.cache.err)||'',
+      all.map(function(x){ return x.id+':'+x.status+':'+x.sender_name+':'+x.close_type; }).join('~')].join('|');
+    if(fSig===CF_FB_SIG) return;
+    CF_FB_SIG=fSig;
     if(st){
       st.textContent=(d.cache&&d.cache.items?'已同步 · ':'未同步 · ')+d.day.slice(5)+' '+hit.length+' 条'
         +(open?('（未解决 '+open+'）'):'');
@@ -5006,7 +5101,7 @@ OWB_CHANGELOG_END */
           var mp=cfMap(), nm={}; for(var mk in mp){ if(Object.prototype.hasOwnProperty.call(mp,mk)) nm[mk]=mp[mk]; }
           nm[from]=cur; cfSetCfg('map',nm);
           /* 已写入的反馈记录也改归当前客户，避免被作用域过滤 */
-          var cache=storeGet(KEY_CF,null), day=viewDay()||todayStr();
+          var cache=cfCache(), day=viewDay()||todayStr();
           (cache&&cache.items||[]).forEach(function(it){
             if(cfDayOf(it)!==day) return;
             if(String(cfCustOf(it)||cfGroupBrand(it.group_name))!==from) return;
@@ -6488,8 +6583,9 @@ OWB_CHANGELOG_END */
     try{
       var cs=getComputedStyle(en);
       if(isOrange(cs.color) || visibleBg(cs.backgroundColor)) return true;
-      var kids=en.querySelectorAll('*');
-      for(var i=0;i<kids.length;i++){ if(isOrange(getComputedStyle(kids[i]).color)) return true; }
+      /* 只抽查前 12 个后代：以前每次遍历入口下所有节点读 computedStyle */
+      var kids=en.querySelectorAll('*'), lim=Math.min(kids.length,12);
+      for(var i=0;i<lim;i++){ if(isOrange(getComputedStyle(kids[i]).color)) return true; }
     }catch(e){}
     return false;
   }
@@ -6851,6 +6947,10 @@ OWB_CHANGELOG_END */
   function renderPortalBar(){
     var el=S('owb-scope'); if(!el) return;
     var t=scopeTenant(), n=scopedRecords().length, o=otherScopeCount();
+    /* 没变化就不重写 DOM：门户探测每 8 秒调一次，以前每次都重建这一段 */
+    var psig=t+'|'+n+'|'+o+'|'+(state.scopeAll?1:0);
+    if(el.getAttribute('data-owb-sig')===psig) return;
+    el.setAttribute('data-owb-sig',psig);
     if(!t){
       el.innerHTML='<span class="n">门户未识别 · 切到取数宝门户后自动识别，记录按门户隔离</span>';
       return;
@@ -7252,18 +7352,24 @@ OWB_CHANGELOG_END */
        绝不用 r.risk / r.failCol 这类列状态文字编造明细。 */
     var items=(r.errItems&&r.errItems.length)?r.errItems.slice():
       (r.err? parseErrItemsFromText(r.err, r.taskShop||'', r.failCol||'') : []);
-    /* ★老数据里可能已存了成功块当明细：展示时再过滤一次，成功的不进问题统计 */
-    items=items.filter(function(x){
+    /* ★老数据里可能已存了成功块当明细，也可能同一报错重复存了多遍：展示前再过滤+去重 */
+    items=dedupeErrItems(items).filter(function(x){
       var why=String((x&&x.why)||''), code=String((x&&x.code)||'');
       if(code && code==='0000') return false;
       if(/成功/.test(why) && !/失败|异常|错误|超时|风控|滑块|失效/.test(why)) return false;
       return true;
     });
     if(!items.length){
+      /* 有原始报错文本但没拆成店铺/连接器明细：把原文展示出来，别只说「没拉到」 */
+      var rawErr=String(r.err||'').trim();
+      if(rawErr && !(/成功/.test(rawErr) && !/失败|异常|错误|超时|风控|滑块|失效/.test(rawErr))){
+        return '<details class="owb-ei"><summary>🔍 报错明细 · 原始报错（未细分到店铺/连接器）</summary>'
+          +'<div class="owb-ei-body"><div class="owb-ei-row"><div class="owb-ei-why">'+esc(rawErr.slice(0,400))+'</div></div></div></details>';
+      }
       /* 没抓到真实明细：给明确提示，方便你点「编辑」手填或重抓，而不是编一条假的 */
       return '<details class="owb-ei"><summary>🔍 报错明细 · 接口未返回具体报错</summary>'
         +'<div class="owb-ei-body"><div class="owb-ei-row"><div class="owb-ei-why">'
-        +'接口未返回该任务的 errMessage（只有列状态）。点卡片「编辑」手填真实报错，或点油猴菜单「重抓报错明细」。'
+        +'接口未返回该任务的 errMessage（只有列状态）。点卡片「编辑」手填真实报错，或点油猴菜单「重抓报错明细」；空结果只缓存 45 秒，稍后重新抓取会自动重试。'
         +'</div></div></div></details>';
     }
     var byShop={}, order=[];
@@ -7579,7 +7685,10 @@ OWB_CHANGELOG_END */
       }
       /* 拿到了更具体的失败原因 → 补进记录 */
       if(row.err && exist.err!==row.err){ exist.err=row.err; changed=true; }
-      if(row.errItems && row.errItems.length){ exist.errItems=row.errItems; changed=true; }
+      if(row.errItems && row.errItems.length){
+        var mergedEI=mergeErrItems(exist.errItems,row.errItems);
+        if(mergedEI.length!==(exist.errItems||[]).length){ exist.errItems=mergedEI; changed=true; }
+      }
       if(changed){
         try{ storeSet(KEY_R,state.records); }catch(e){}
         state.monitor.fails=(state.monitor.fails||[]).slice(0,19);
@@ -7610,7 +7719,7 @@ OWB_CHANGELOG_END */
       hours:String(randHandleHours()), status:'处理中',
       category:(cols.indexOf('取数执行')>=0?'连接器异常':'平台异常'),
       risk:'取数执行：'+(row.ftxt||'-')+'；数据入库：'+(row.stxt||'-'),
-      err:row.err||'', errItems:row.errItems||[],
+      err:row.err||'', errItems:dedupeErrItems(row.errItems||[]),
       createdAt:now.getTime(),
       auto:true, taskKey:tk, taskName:row.name||'', taskShop:row.shop||'',
       jobUuid:row.jobUuid||'', planType:row.planType||'',
@@ -9000,7 +9109,10 @@ OWB_CHANGELOG_END */
       if(tg && (tg.tagName==='INPUT'||tg.tagName==='TEXTAREA'||tg.tagName==='SELECT')) return;
       closePage();
     }, true);
+    var __owbHeavyAt=0;
     setInterval(function(){
+      /* 页面在后台不做这些检测（以前每秒照跑，切换标签后回来还会卡一下） */
+      if(document.hidden) return;
       /* URL 变化：以前一律不收起，怕抓取翻页时把工作台关掉。
          现在改按「路径」判断——翻页只改 query / hash，pathname 不变，不会误关；
          真正切到别的模块（pathname 变了）才收起，避免工作台盖在新页面上。
@@ -9012,14 +9124,23 @@ OWB_CHANGELOG_END */
         if(pageState.open && !scraping){ try{ closePage(); }catch(e){} }
         /* 换页后门户可能整块重建侧栏，300ms 后补一次入口 */
         setTimeout(function(){ try{ injectSideEntry(); }catch(e){} }, 300);
+        __owbHeavyAt=0;
       }
-      /* 入口被门户重渲染冲掉、或被塞进折叠子菜单里看不见 → 重建 */
-      if(!entryUsable()){
+      /* 每秒只做廉价「入口连通性」检查：getBoundingClientRect/getComputedStyle 成百次
+         的完整样式同步（suppressNativeMenu）从每秒改到每 5 秒，页面不再一卡一卡。 */
+      var en=document.getElementById(MENU_ID);
+      if(!en || !en.isConnected){
         injectSideEntry();
         if(pageState.open) setEntryActive(true);
+        __owbHeavyAt=0;
       }
       remountIfLost();
-      if(pageState.open){
+      if(pageState.open && Date.now()-__owbHeavyAt>=5000){
+        __owbHeavyAt=Date.now();
+        /* 入口被门户重渲染冲掉、或被塞进折叠子菜单里看不见 → 重建 */
+        if(!entryUsable()){
+          injectSideEntry();
+        }
         applyPageRect();
         /* 门户 SPA 重渲染会把入口和原生选中态一起重置：同步重做一次（内部先撤再压）。
            撤和做都在同一个同步块里，中间不会绘制，所以看不到闪烁。
@@ -9032,10 +9153,18 @@ OWB_CHANGELOG_END */
   /* 菜单区域被 Vue 重建时立刻补回来（不做全量扫描，只监听侧栏容器） */
   function watchMenuDom(){
     try{
+      var lastChk=0;
       var mo=new MutationObserver(function(){
-        if(entryUsable()) return;
+        /* 整页 DOM 每次变动都直接跑 entryUsable() 会很重（TreeWalker + Range 触发布局）：
+           先用廉价的存在性判断；入口在且刚核验过就立刻返回，只有不在 DOM 或超时才做完整检查 */
+        var en=document.getElementById(MENU_ID);
+        if(en && en.isConnected && Date.now()-lastChk<5000) return;
         clearTimeout(watchMenuDom.t);
-        watchMenuDom.t=setTimeout(function(){ injectSideEntry(); }, 220);
+        watchMenuDom.t=setTimeout(function(){
+          lastChk=Date.now();
+          if(entryUsable()) return;
+          injectSideEntry();
+        }, en && en.isConnected ? 400 : 180);
       });
       mo.observe(document.body, {childList:true, subtree:true});
     }catch(e){}
@@ -9052,7 +9181,9 @@ OWB_CHANGELOG_END */
   }
   function remountIfLost(){
     if(document.getElementById('owb-root') && sr) return false;
-    mountRoot(); bind(); refreshAll();
+    mountRoot(); bind();
+    CF_FB_SIG='';
+    refreshAll();
     try{ startMonitor(); }catch(e){}
     if(pageState.open){
       var p=S('owb-page'); if(p) p.classList.add('open');
