@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.115
+// @version      1.14.116
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号；同时统计客户群反馈问题
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -31,6 +31,15 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.116": {
+    "date": "2026-12-24",
+    "summary": "「看全部门户」改成可选择门户：顶部切换门户弹层，调用本地监控服务的门户清单/切换/运行概览接口，并支持按所选门户查看登记、工时、工单与客户反馈。",
+    "items": [
+      {"tag":"新增","title":"切换门户（可选择任意门户）","desc":"顶部「看全部门户」改为「切换门户 ▾」：点开可搜索的门户列表（默认调用本地数据完整度监控系统 GET /api/portal/list 的 241 个门户），选中后调 POST /api/portal/switch 切换并自动拉该门户当日运行概览（/api/qsb/run/overview）显示在门户条。"},
+      {"tag":"新增","title":"按所选门户查看数据","desc":"选中门户后，登记列表、工时文本、当日总时长分配、工单、客户群反馈都按该门户过滤；「当前登录门户」可一键切回并刷新当前门户接口。服务未启动时自动降级为上次缓存的门户清单或本机记录里出现过的门户，并保留「全部门户混合核对」选项。"},
+      {"tag":"优化","title":"服务地址可配置","desc":"门户面板里可修改本地监控服务地址（默认 http://127.0.0.1:8765），请求失败会自动走油猴跨域兜底。"}
+    ]
+  },
   "1.14.115": {
     "date": "2026-12-24",
     "summary": "修复报错明细重复 3 条、部分任务拉不到报错，并大幅降低脚本对页面的卡顿（轮询降频、缓存瘦身、巡检请求收敛）。",
@@ -778,8 +787,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.115';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.115'; }
+      return v?String(v):'1.14.116';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.116'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -3479,12 +3488,20 @@ OWB_CHANGELOG_END */
     return false;
   }
   function scopeTenant(){ return (state.portal && state.portal.tenant) || ''; }
+  /* 当前查看的门户：默认跟登录门户一致；在「切换门户」里选了别的门户时临时查看该门户的本地记录 */
+  function viewTenant(){
+    if(state.viewPortal){
+      var lg=scopeTenant();
+      if(!lg || !tnSame(state.viewPortal, lg)) return state.viewPortal;
+    }
+    return scopeTenant();
+  }
   function recTenant(r){ return r ? (r.tenant || r.customer || '') : ''; }
 
-  /* 当前作用域：默认只看当前门户；打开「看全部」时才汇总所有门户 */
+  /* 当前作用域：默认只看当前查看的门户；选「全部门户」时才汇总所有门户 */
   function inScope(r){
     if(state.scopeAll) return true;
-    var t=scopeTenant();
+    var t=viewTenant();
     if(!t) return true;
     var rt=recTenant(r);
     if(!rt) return true;
@@ -3780,6 +3797,8 @@ OWB_CHANGELOG_END */
 
     /* 真切换才中止翻页巡检：那是上一个门户的页面，继续登记只会串 */
     if(!first){
+      /* 登录门户真的变了：清掉之前手动选择查看的门户，回到新登录门户 */
+      if(state.viewPortal){ state.viewPortal=''; try{ storeSet('view_portal_v1',''); }catch(e){} }
       try{ if(scraping) scrapeAbort=true; }catch(e){}
       /* 上一条门派的抓取数字/日报预览不能继续显示，否则会误当成新门户的 */
       state.lastScrape=null; state.lastScrapeAt=0;
@@ -4594,13 +4613,13 @@ OWB_CHANGELOG_END */
   }
   function tkScopeItems(items){
     items=items||(state.tickets&&state.tickets.items)||[];
-    var ten=scopeTenant();
+    var ten=viewTenant();
     if(!ten || state.scopeAll) return items;
     return items.filter(function(t){ return tkTenantHit(t, ten); });
   }
   function tkOtherTenant(items){
     items=items||[];
-    var ten=scopeTenant();
+    var ten=viewTenant();
     if(!ten || state.scopeAll) return 0;
     var n=0;
     items.forEach(function(t){ if(t && !tkTenantHit(t,ten)) n++; });
@@ -4720,7 +4739,7 @@ OWB_CHANGELOG_END */
     var box=S('owb-tk-list'), st=S('owb-tk-state'), dot=S('owb-tk-dot');
     if(!box) return;
     var rec=state.tickets||{items:[]}, all=rec.items||[], meta=rec.meta||null;
-    var items=tkScopeItems(all), cut=tkOtherTenant(all), ten=scopeTenant();
+    var items=tkScopeItems(all), cut=tkOtherTenant(all), ten=viewTenant();
     if(st){
       if(items.length){
         var d=new Date(rec.at||Date.now());
@@ -4921,9 +4940,9 @@ OWB_CHANGELOG_END */
     }
     state.records.push({
       id:rid, kind:'feedback', auto:false,
-      tenant:scopeTenant()||cfCustOf(it)||brand,
-      /* 客户名优先跟当前门户一致，客户反馈与运维问题才共用同一个工时分配组 */
-      customer:scopeTenant()||cfCustOf(it)||'未命名',
+      tenant:viewTenant()||cfCustOf(it)||brand,
+      /* 客户名优先跟当前查看门户一致，客户反馈与运维问题才共用同一个工时分配组 */
+      customer:viewTenant()||cfCustOf(it)||'未命名',
       runDay:day, createdAt:it.created_at||it.msg_time,
       taskName:brand, taskShop:it.sender_name||'',
       content:'客户群反馈：处理「'+brand+'」客户反馈的问题',
@@ -4979,7 +4998,7 @@ OWB_CHANGELOG_END */
       return 0;
     }
     if(cache.at && Date.now()-cache.at>CF_TTL && !CF_FETCHING) cfFetch();
-    var day=viewDay()||todayStr(), ten=scopeTenant(), added=0;
+    var day=viewDay()||todayStr(), ten=viewTenant(), added=0;
     (cache.items||[]).forEach(function(it){
       if(!it || cfSkip(it)) return;
       if(cfDayOf(it)!==day) return;
@@ -4993,7 +5012,7 @@ OWB_CHANGELOG_END */
     return added;
   }
   function cfDayItems(){
-    var cfg=cfCfg(), cache=cfCache(), day=viewDay()||todayStr(), ten=scopeTenant();
+    var cfg=cfCfg(), cache=cfCache(), day=viewDay()||todayStr(), ten=viewTenant();
     var items=(cache&&Array.isArray(cache.items))?cache.items:[];
     var hit=[], other=0;
     items.forEach(function(it){
@@ -5096,7 +5115,7 @@ OWB_CHANGELOG_END */
         var t=e.target;
         if(!t||!t.dataset) return;
         if(t.dataset.cfbind){
-          var from=t.dataset.cfbind, cur=scopeTenant();
+          var from=t.dataset.cfbind, cur=viewTenant();
           if(!cur){ toast('当前门户还没识别到客户名，稍后再试'); return; }
           var mp=cfMap(), nm={}; for(var mk in mp){ if(Object.prototype.hasOwnProperty.call(mp,mk)) nm[mk]=mp[mk]; }
           nm[from]=cur; cfSetCfg('map',nm);
@@ -5138,7 +5157,7 @@ OWB_CHANGELOG_END */
     records:[], report:null,
     records2:[], // 兼容：无
     recFilter:'',   // 登记列表分类筛选：''=全部 / done / open / ticket / ops / tt:* / st:*
-    portal:{ tenant:'', operator:'', at:0 }, scopeAll:false,
+    portal:{ tenant:'', operator:'', at:0 }, scopeAll:false, viewPortal:'', ppOverview:null,
     filterCustomer:'全部客户', wlMode:'detail', editId:null, generated:false, tab:'worklog'
   };
 
@@ -5164,6 +5183,24 @@ OWB_CHANGELOG_END */
   .owb-scope .n{color:#94a3b8}
   .owb-scope-btn{border:1px solid #e2e8f0;background:#fff;border-radius:11px;padding:1px 8px;font-size:10.5px;color:#0f9d6e;cursor:pointer;line-height:1.6}
   .owb-scope-btn:hover{border-color:#0f9d6e;background:#f2faf7}
+  /* 门户选择面板（选择要查看的门户） */
+  .owb-pp{margin-top:6px;border:1px solid #e2e8f0;border-radius:8px;background:#fff;box-shadow:0 6px 18px rgba(15,23,42,.08);overflow:hidden;max-width:720px}
+  .owb-pp-q{display:flex;gap:6px;align-items:center;padding:6px 8px;border-bottom:1px solid #eef1f6;background:#fafbfc}
+  .owb-pp-q input{flex:1;min-width:0;height:26px;border:1px solid #e2e8f0;border-radius:6px;padding:0 8px;font-size:12px;outline:none}
+  .owb-pp-q input:focus{border-color:#0f9d6e}
+  .owb-pp-list{max-height:230px;overflow:auto;padding:4px}
+  .owb-pp-item{display:flex;align-items:center;gap:6px;width:100%;text-align:left;border:0;background:transparent;border-radius:6px;padding:5px 8px;cursor:pointer;font-size:12px;color:#1f2937}
+  .owb-pp-item:hover{background:#f0faf6}
+  .owb-pp-item.cur{background:#ecfdf5}
+  .owb-pp-item .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .owb-pp-item .bd{flex:0 0 auto;font-size:10px;border-radius:8px;padding:0 5px;line-height:16px;background:#f1f5f9;color:#64748b}
+  .owb-pp-item .bd.cur{background:#d1fae5;color:#047857}
+  .owb-pp-item .bd.mon{background:#eef2ff;color:#4338ca}
+  .owb-pp-item .bd.none{background:transparent;color:#cbd5e1}
+  .owb-pp-sep{height:1px;background:#eef1f6;margin:4px 6px}
+  .owb-pp-foot{padding:5px 9px;border-top:1px solid #eef1f6;background:#fafbfc;font-size:10.5px;color:#94a3b8;line-height:1.6}
+  .owb-pp-foot b{color:#0f7a59;font-weight:600}
+  .owb-pp-empty{padding:12px 8px;color:#94a3b8;font-size:11.5px;line-height:1.7;text-align:center}
   .owb-top-sp{flex:1}
   .owb-x{border:none;background:none;font-size:16px;color:#9aa4b2;cursor:pointer;line-height:1;padding:6px 8px;border-radius:4px}
   .owb-x:hover{background:#f2f4f7;color:#f43f5e}
@@ -5563,6 +5600,7 @@ OWB_CHANGELOG_END */
           <div class="owb-ptitle">运维日报工作台<span class="owb-ver" id="owb-ver"></span></div>
           <div class="owb-pmeta">自动同步「计划中心」运行记录 · 登记一次，工时与日报一起出</div>
           <div class="owb-scope" id="owb-scope"></div>
+          <div class="owb-pp" id="owb-pp" style="display:none"></div>
         </div>
         <div class="owb-top-sp"></div>
         <button class="owb-mini" id="owb-scrape">↻ 重新抓取</button>
@@ -6911,6 +6949,7 @@ OWB_CHANGELOG_END */
 
   /* ============ 初始化状态 ============ */
   state.records = storeGet(KEY_R, []);
+  try{ state.viewPortal=String(storeGet('view_portal_v1','')||''); }catch(e){ state.viewPortal=''; }
   state.report  = storeGet(KEY_RP, null) || defReport();
   state.tickets = storeGet(KEY_T, null) || { at:0, src:'', items:[] };
   state.tkFill  = storeGet('tickets_fill_v1', true) !== false;
@@ -6939,31 +6978,296 @@ OWB_CHANGELOG_END */
   /* ============ 客户下拉 ============ */
   function refreshCustomers(){
     var set={}; scopedRecords().forEach(function(r){ if(r.customer) set[r.customer]=1; });
-    var t=scopeTenant(); if(t) set[t]=1;
+    var t=viewTenant(); if(t) set[t]=1;
     S('o-cust-list').innerHTML=Object.keys(set).map(function(c){ return '<option value="'+esc(c)+'">'; }).join('');
+  }
+
+  /* ============ 门户作用域条 + 门户选择器 ============
+     门户清单/切换调用本地「数据完整度监控系统」的接口（默认 http://127.0.0.1:8765）：
+       GET  /api/portal/list                  全部门户清单（tenantId / tenantName）
+       POST /api/portal/switch {tenantId}     用已保存的账密切到该门户
+       GET  /api/qsb/run/overview?date=       该门户当日运行概览（成功/失败/运行中）
+     本地服务没开时降级：用上次缓存的门户清单 → 本机记录里出现过的门户。 */
+  var KEY_VP='view_portal_v1', KEY_VP_BASE='portal_api_base_v1', KEY_VP_CACHE='portal_list_cache_v1';
+  var PP_DEF_BASE='http://127.0.0.1:8765';
+  var PP_CACHE={at:0,list:[],active:'',activeName:'',err:'',from:''};
+  var PP_OPEN=false, PP_Q='';
+  function ppBase(){
+    var v='';
+    try{ v=String(storeGet(KEY_VP_BASE,'')||'').trim(); }catch(e){}
+    return (v||PP_DEF_BASE).replace(/\/+$/,'');
+  }
+  function ppSetBase(u){ try{ storeSet(KEY_VP_BASE,String(u||'').trim()); }catch(e){} PP_CACHE.at=0; }
+  function ppReq(path, method, body){
+    var url=ppBase()+path, httpErr=null;
+    function viaGM(){
+      return new Promise(function(resolve, reject){
+        if(typeof GM_xmlhttpRequest!=='function'){ reject(new Error('不能访问本地服务')); return; }
+        try{
+          GM_xmlhttpRequest({ method:method||'GET', url:url, timeout:8000,
+            headers:(method==='POST'?{'Content-Type':'application/json'}:{}),
+            data:(method==='POST'?JSON.stringify(body||{}):undefined),
+            onload:function(r){
+              var j=null; try{ j=JSON.parse(r.responseText||'null'); }catch(e){}
+              if(r.status>=200 && r.status<300 && j) resolve(j);
+              else reject(new Error((j&&j.error)||('HTTP '+r.status)));
+            },
+            onerror:function(){ reject(new Error('连不上 '+ppBase())); },
+            ontimeout:function(){ reject(new Error('本地服务请求超时')); }
+          });
+        }catch(e){ reject(e); }
+      });
+    }
+    var opt={method:method||'GET', credentials:'omit'};
+    if(method==='POST'){ opt.headers={'Content-Type':'application/json'}; opt.body=JSON.stringify(body||{}); }
+    return pageFetch(url,opt).then(function(r){
+      return r.json().then(function(j){
+        if(!r.ok){ httpErr=new Error((j&&j.error)||('HTTP '+r.status)); throw httpErr; }
+        return j;
+      });
+    }).catch(function(e){
+      if(httpErr) throw httpErr;
+      return viaGM().catch(function(){ throw e; });
+    });
+  }
+  function ppCountMap(){
+    var g={};
+    (state.records||[]).forEach(function(r){
+      var t=recTenant(r)||'';
+      if(t) g[t]=(g[t]||0)+1;
+    });
+    return g;
+  }
+  function ppLocalList(){
+    var g={};
+    (state.records||[]).forEach(function(r){
+      var t=recTenant(r)||'';
+      if(!t) return;
+      if(!g[t]) g[t]={tenantId:'', tenantName:t, n:0};
+      g[t].n++;
+    });
+    var lg=scopeTenant();
+    if(lg && !g[lg]) g[lg]={tenantId:'', tenantName:lg, n:0};
+    var out=[];
+    Object.keys(g).forEach(function(k){ out.push(g[k]); });
+    out.sort(function(a,b){ return b.n-a.n; });
+    return out;
+  }
+  function ppLoadList(force, cb){
+    if(!force && PP_CACHE.list.length && Date.now()-PP_CACHE.at<5*60*1000){ if(cb) cb(PP_CACHE); return; }
+    if(!force && !PP_CACHE.at){
+      try{
+        var c=storeGet(KEY_VP_CACHE,null);
+        if(c && Array.isArray(c.list) && c.list.length){
+          PP_CACHE={at:c.at||0, list:c.list, active:c.active||'', activeName:c.activeName||'', err:'', from:'cache'};
+          if(Date.now()-PP_CACHE.at<5*60*1000){ if(cb) cb(PP_CACHE); return; }
+        }
+      }catch(e){}
+    }
+    ppReq('/api/portal/list','GET').then(function(j){
+      var list=(j&&j.list||[]).map(function(x){ return {tenantId:String(x.tenantId||''), tenantName:String(x.tenantName||'')}; });
+      PP_CACHE={at:Date.now(), list:list, active:String(j&&j.active||''), activeName:String(j&&j.activeName||''), err:'', from:'api'};
+      try{ storeSet(KEY_VP_CACHE,{at:PP_CACHE.at,list:list,active:PP_CACHE.active,activeName:PP_CACHE.activeName}); }catch(e){}
+      if(cb) cb(PP_CACHE);
+    }).catch(function(e){
+      var had=PP_CACHE.list&&PP_CACHE.list.length;
+      PP_CACHE={at:Date.now(), list:PP_CACHE.list||[], active:'', activeName:'', err:String(e&&e.message||e), from:had?'cache':'local'};
+      if(cb) cb(PP_CACHE);
+    });
+  }
+  function ppPickerData(){
+    var data=null;
+    if(PP_CACHE.list && PP_CACHE.list.length) data=PP_CACHE;
+    if(!data){
+      try{
+        var c=storeGet(KEY_VP_CACHE,null);
+        if(c && Array.isArray(c.list) && c.list.length) data={at:c.at||0,list:c.list,active:c.active||'',activeName:c.activeName||'',err:PP_CACHE.err||'',from:'cache'};
+      }catch(e){}
+    }
+    if(!data) data={at:0,list:ppLocalList(),active:'',activeName:'',err:PP_CACHE.err||'',from:'local'};
+    return {data:data, localOnly:data.from==='local'};
+  }
+  function ppRenderShell(){
+    var pp=S('owb-pp'); if(!pp) return;
+    if(!pp.querySelector('#owb-pp-q')){
+      pp.innerHTML='<div class="owb-pp-q">'
+        +'<input id="owb-pp-q" autocomplete="off" spellcheck="false" placeholder="搜门户：公司名关键词 / 编号">'
+        +'<button class="owb-mini" id="owb-pp-refresh" title="重新调用 /api/portal/list 读取门户清单">刷新</button>'
+        +'<button class="owb-mini" id="owb-pp-set" title="设置本地「数据完整度监控系统」的服务地址">服务地址</button>'
+        +'</div><div class="owb-pp-list" id="owb-pp-list"></div><div class="owb-pp-foot" id="owb-pp-foot"></div>';
+      var inp=pp.querySelector('#owb-pp-q');
+      inp.value=PP_Q;
+      inp.oninput=function(){ PP_Q=inp.value; ppRenderList(); };
+      var rf=pp.querySelector('#owb-pp-refresh');
+      rf.onclick=function(){ ppLoadList(true, function(){ if(PP_OPEN) ppRenderList(); }); };
+      var st=pp.querySelector('#owb-pp-set');
+      st.onclick=function(){
+        var cur=ppBase();
+        var v=prompt('本地「数据完整度监控系统」服务地址：', cur);
+        if(v===null) return;
+        ppSetBase(v);
+        toast('门户接口地址已设为 '+ppBase()+'，正在重新读取门户清单');
+        ppLoadList(true, function(){ if(PP_OPEN) ppRenderList(); });
+      };
+    }
+  }
+  function ppRenderList(){
+    var pp=S('owb-pp'); if(!pp) return;
+    var listEl=S('owb-pp-list'); if(!listEl) return;
+    var pd=ppPickerData(), data=pd.data, counts=ppCountMap(), vt=viewTenant(), lg=scopeTenant();
+    function cntOf(name){
+      if(!name) return 0;
+      if(counts[name]) return counts[name];
+      var n=0;
+      for(var k in counts){ if(tnSame(k,name)) n+=counts[k]; }
+      return n;
+    }
+    var items=(data.list||[]).map(function(x){
+      return {tenantId:String(x.tenantId||''), tenantName:String(x.tenantName||''), n:cntOf(x.tenantName||'')};
+    }).filter(function(x){ return !!x.tenantName; });
+    items.sort(function(a,b){
+      function rank(x){
+        if(!state.scopeAll && vt && tnSame(x.tenantName, vt)) return 0;
+        if(data.active && x.tenantId===data.active) return 1;
+        if(data.activeName && x.tenantName===data.activeName) return 1;
+        if(lg && tnSame(x.tenantName, lg)) return 2;
+        return x.n?3:4;
+      }
+      var ra=rank(a), rb=rank(b);
+      if(ra!==rb) return ra-rb;
+      if(ra===3) return b.n-a.n;
+      if(ra===4) return a.tenantName.localeCompare(b.tenantName,'zh');
+      return 0;
+    });
+    var total=items.length, q=PP_Q.trim().toLowerCase();
+    var filtered=q?items.filter(function(x){ return x.tenantName.toLowerCase().indexOf(q)>=0 || x.tenantId.indexOf(q)>=0; }):items;
+    var shown=filtered.slice(0,80);
+    var html='';
+    if(!q){
+      html+='<div class="owb-pp-sep"></div>';
+      html+='<button class="owb-pp-item'+((!state.scopeAll && lg && vt && tnSame(vt,lg))?' cur':'')+'" data-pp-login="1"><span class="nm">当前登录门户：'+esc(lg||'未识别')+'</span><span class="bd">'+cntOf(lg)+' 条</span></button>';
+      html+='<button class="owb-pp-item'+(state.scopeAll?' cur':'')+'" data-pp-all="1"><span class="nm">全部门户（混合核对，不用于日报）</span><span class="bd">'+((state.records||[]).length)+' 条</span></button>';
+      html+='<div class="owb-pp-sep"></div>';
+    }
+    html+=shown.map(function(x){
+      var isCur=!state.scopeAll && vt && tnSame(x.tenantName, vt);
+      var isMon=(data.active && x.tenantId===data.active) || (data.activeName && x.tenantName===data.activeName);
+      return '<button class="owb-pp-item'+(isCur?' cur':'')+'" data-pp-tid="'+esc(x.tenantId)+'" data-pp-name="'+esc(x.tenantName)+'">'
+        +'<span class="nm">'+esc(x.tenantName)+'</span>'
+        +(isCur?'<span class="bd cur">当前查看</span>':'')
+        +(isMon?'<span class="bd mon">监控当前</span>':'')
+        +'<span class="bd'+(x.n?'':' none')+'">'+x.n+' 条</span></button>';
+    }).join('');
+    if(!shown.length) html+='<div class="owb-pp-empty">没有匹配的门户'+(q?('：「'+esc(PP_Q)+'」'):'')+'</div>';
+    else if(filtered.length>shown.length) html+='<div class="owb-pp-empty">只显示前 '+shown.length+' 个（共 '+filtered.length+' 个），输入关键词缩小范围</div>';
+    listEl.innerHTML=html;
+    var foot=S('owb-pp-foot');
+    if(foot){
+      var src=data.from==='api'?('门户接口已连接（<b>'+esc(ppBase())+'</b>）')
+        :(data.from==='cache'?'使用上次缓存的门户清单（本地服务未连接，点「刷新」重试）'
+          :('本地监控服务未连接（'+esc(ppBase())+'），仅列出本机记录里的门户'));
+      var curOv=state.ppOverview;
+      foot.innerHTML=src+(data.err?(' · '+esc(data.err)):'')
+        +(curOv&&curOv.tenantName&&tnSame(curOv.tenantName,vt)
+          ?('<br>接口概览 '+esc(String(curOv.date||'').slice(5))+'：运行 <b>'+curOv.total+'</b> · 成功 <b>'+curOv.ok+'</b> · 失败 <b>'+curOv.fail+'</b>'+(curOv.running?(' · 运行中 '+curOv.running):''))
+          :'');
+    }
+  }
+  function togglePortalPicker(){
+    var pp=S('owb-pp'); if(!pp) return;
+    PP_OPEN=!PP_OPEN;
+    pp.style.display=PP_OPEN?'block':'none';
+    if(!PP_OPEN) return;
+    ppRenderShell();
+    ppRenderList();
+    ppLoadList(false, function(){ if(PP_OPEN) ppRenderList(); });
+  }
+  function closePortalPicker(){
+    PP_OPEN=false;
+    var pp=S('owb-pp'); if(pp) pp.style.display='none';
+  }
+  /* 选择门户：先切工作台查看作用域；带 tenantId 时再调监控系统切门户 + 拉当日运行概览 */
+  function pickPortal(tid, name, all){
+    closePortalPicker();
+    if(all){
+      state.scopeAll=true; state.viewPortal='';
+      try{ storeSet(KEY_VP,''); }catch(e){}
+      renderPortalBar(); renderRecords(); renderWorklog(); renderTickets(); renderFeedback();
+      toast('已显示全部门户（仅核对，日报会混在一起）');
+      return;
+    }
+    var lg=scopeTenant();
+    state.scopeAll=false;
+    state.ppOverview=null;
+    if(!name || (lg && tnSame(name, lg))) state.viewPortal='';
+    else state.viewPortal=name;
+    try{ storeSet(KEY_VP, state.viewPortal); }catch(e){}
+    renderPortalBar(); renderRecords(); renderWorklog(); renderTickets(); renderFeedback();
+    if(!tid){
+      if(!state.viewPortal){
+        toast('已回到当前登录门户：'+(lg||'未识别'));
+        /* 回到当前登录门户时用已有接口刷新该门户数据 */
+        try{ cfFetch(); }catch(e){}
+        setTimeout(function(){ try{ monScan(true); }catch(e){} }, 200);
+      }else{
+        toast('正在查看门户：'+state.viewPortal+'（本地已有记录；本地监控服务未连接，接口未切换）');
+      }
+      return;
+    }
+    var nm=name||tid;
+    toast('正在切换到门户：'+nm+' …');
+    ppReq('/api/portal/switch','POST',{tenantId:tid}).then(function(j){
+      var st=j||{};
+      nm=st.tenantName||st.activeName||nm;
+      toast('监控系统已切到门户：'+nm+'，正在拉当日运行概览…');
+      var d=viewDay()||todayStr();
+      return ppReq('/api/qsb/run/overview?date='+encodeURIComponent(d),'GET').then(function(ov){
+        if(ov && ov.ok!==false){
+          state.ppOverview={ date:ov.date||d, tenantId:ov.tenantId||tid, tenantName:ov.tenantName||nm,
+            total:(ov.total!=null?ov.total:ov.count)||0, ok:ov.okRows||0, fail:ov.fail||0,
+            running:ov.runRows||0, pending:ov.waitRows||0 };
+        }
+        renderPortalBar(); renderRecords(); renderWorklog(); renderTickets(); renderFeedback();
+        if(PP_OPEN) ppRenderList();
+        toast('门户「'+nm+'」接口已调用：当日运行 '+(state.ppOverview?state.ppOverview.total:'?')+' 条'
+          +(state.ppOverview?('（成功 '+state.ppOverview.ok+' / 失败 '+state.ppOverview.fail+'）'):''));
+      }).catch(function(e2){
+        renderPortalBar();
+        toast('门户「'+nm+'」已切换，但当日运行概览接口失败：'+String(e2&&e2.message||e2));
+      });
+    }).catch(function(e){
+      toast('切换门户失败：'+String(e&&e.message||e)+'（本地监控服务未启动，或账号没有该门户权限）');
+    });
   }
 
   /* ============ 门户作用域条 ============ */
   function renderPortalBar(){
     var el=S('owb-scope'); if(!el) return;
-    var t=scopeTenant(), n=scopedRecords().length, o=otherScopeCount();
-    /* 没变化就不重写 DOM：门户探测每 8 秒调一次，以前每次都重建这一段 */
-    var psig=t+'|'+n+'|'+o+'|'+(state.scopeAll?1:0);
-    if(el.getAttribute('data-owb-sig')===psig) return;
-    el.setAttribute('data-owb-sig',psig);
-    if(!t){
-      el.innerHTML='<span class="n">门户未识别 · 切到取数宝门户后自动识别，记录按门户隔离</span>';
-      return;
+    var vt=viewTenant(), lg=scopeTenant(), n=scopedRecords().length, o=otherScopeCount();
+    var ov=state.ppOverview, ovTxt='';
+    if(ov && vt && ov.tenantName && tnSame(ov.tenantName, vt) && (!viewDay() || ov.date===viewDay())){
+      ovTxt='接口 '+(ov.date?String(ov.date).slice(5):'')+'：运行 '+ov.total+' · 成功 '+ov.ok+' · 失败 '+ov.fail+(ov.running?(' · 运行中 '+ov.running):'');
     }
-    el.innerHTML='<span class="t" title="'+esc(t)+'">当前门户 <b>'+esc(t.length>18?t.slice(0,18)+'…':t)+'</b></span>'
-      +'<span class="n">'+n+' 条记录'+(o?(' · 另 '+o+' 条属于其它门户'):'')+'</span>'
-      +((o||state.scopeAll)?'<button class="owb-scope-btn" id="owb-scope-all">'+(state.scopeAll?'只看当前门户':'看全部门户')+'</button>':'');
-    var b=S('owb-scope-all');
-    if(b) b.onclick=function(){
-      state.scopeAll=!state.scopeAll;
-      renderPortalBar(); renderRecords(); renderWorklog(); renderTickets();
-      toast(state.scopeAll?'已显示全部门户（日报会混在一起，仅供核对）':'已只看当前门户');
-    };
+    /* 没变化就不重写 DOM：门户探测每 15 秒调一次，以前每次都重建这一段 */
+    var psig=vt+'|'+lg+'|'+n+'|'+o+'|'+(state.scopeAll?1:0)+'|'+ovTxt;
+    if(el.getAttribute('data-owb-sig')!==psig){
+      el.setAttribute('data-owb-sig',psig);
+      if(!vt){
+        el.innerHTML='<span class="n">门户未识别 · 切到取数宝门户后自动识别，记录按门户隔离</span>'
+          +'<button class="owb-scope-btn" id="owb-pp-btn" title="选择要查看的门户">切换门户 ▾</button>';
+      }else{
+        var otherView=!!(lg && !tnSame(vt, lg));
+        var nameTxt=vt.length>18?vt.slice(0,18)+'…':vt;
+        el.innerHTML='<span class="t" title="'+esc(vt)+'">'+(otherView?'查看门户':'当前门户')+' <b>'+esc(nameTxt)+'</b></span>'
+          +'<span class="n">'+n+' 条记录'+(o?(' · 另 '+o+' 条属于其它门户'):'')
+          +(otherView&&lg?(' · 登录门户 '+esc(lg.length>14?lg.slice(0,14)+'…':lg)):'')
+          +(state.scopeAll?' · 全部门户混合核对':'')
+          +(ovTxt?(' · '+esc(ovTxt)):'')+'</span>'
+          +'<button class="owb-scope-btn" id="owb-pp-btn" title="选择要查看的门户（调用本地监控服务的门户清单/切换接口）">切换门户 ▾</button>';
+      }
+    }
+    var b=S('owb-pp-btn');
+    if(b) b.onclick=function(e){ if(e&&e.stopPropagation) e.stopPropagation(); togglePortalPicker(); };
   }
 
   /* ============ 登记列表（只列当前门户） ============ */
@@ -7247,7 +7551,7 @@ OWB_CHANGELOG_END */
     try{
       var hcEl=S('owb-hourcap');
       if(!hcEl) return;
-      var cCust=scopeTenant()||((dayScoped()[0]||{}).customer||'');
+      var cCust=viewTenant()||((dayScoped()[0]||{}).customer||'');
       var cDay=viewDay()||todayStr();
       var md=hourCapMap()[cCust+'|'+cDay];
       hcEl.value=(md===undefined||md===null)?'':md;
@@ -8152,13 +8456,15 @@ OWB_CHANGELOG_END */
   /* 把抓取结果直接落入日报配置与预览 */
   function applyScrapeToReport(d){
     if(!d || !d.ok) return;
+    /* 正在查看别的门户时，当前登录门户的页面统计不能写进日报（会串门户） */
+    if(state.viewPortal && scopeTenant() && !tnSame(state.viewPortal, scopeTenant())) return;
     var rp = state.report || defReport();
     rp.total=d.total; rp.success=d.success; rp.running=d.running; rp.pending=d.pending;
     rp.intercept=d.failed;
     rp.systemStatus = d.failed>0 ? 'warning' : 'normal';
     var rst=recStats(dayScoped());
     rp.issueTotal=rst.total; rp.resolvedCnt=rst.done; rp.openCnt=rst.open; rp.openBreak=openBreakTxt(rst);
-    rp.clientName = scopeTenant() || d.tenant || rp.clientName;
+    rp.clientName = viewTenant() || d.tenant || rp.clientName;
     if(d.operator) rp.reporter=d.operator;
     rp.endDate=viewDay()||todayStr(); rp.reportTime=nowTime();
     if(!rp.startDate) rp.startDate=todayStr();
@@ -8217,9 +8523,11 @@ OWB_CHANGELOG_END */
 
   function generateWith(d){
     d=d||{ok:false};
+    /* 正在查看别的门户时，不使用当前登录门户的页面统计，只用该门户自己的登记记录生成 */
+    if(state.viewPortal && scopeTenant() && !tnSame(state.viewPortal, scopeTenant())) d={ok:false};
     /* ★生成前把当天客户群反馈同步进登记：与运行失败、工单一起进日报问题统计与工时 */
     try{ cfApplyToDay(); }catch(e){}
-    /* 只生成当前门户的工时/日报；别的门户的记录不参与；日历切到某天时只出那天的 */
+    /* 只生成当前查看门户的工时/日报；别的门户的记录不参与；日历切到某天时只出那天的 */
     var rs=dayScoped();
     /* 生成前再兜一次客户 2 小时上限，保证工时文本/日报里的数字不超 */
     try{ if(capHoursByCustomer().changed){ renderRecords(); } }catch(e){}
@@ -8240,8 +8548,8 @@ OWB_CHANGELOG_END */
     var bi=buildIssuesAndTodos(rs), todos=bi.todos, issues=bi.issues;
     var rst=recStats(rs);
     var rp=defReport();
-    // 客户名称：优先用当前门户，其次用页面识别的租户/登记里的客户
-    rp.clientName = scopeTenant() || d.tenant || (customers.length===1?customers[0]:customers.join('、')) || '';
+    // 客户名称：优先用当前查看门户，其次用页面识别的租户/登记里的客户
+    rp.clientName = viewTenant() || d.tenant || (customers.length===1?customers[0]:customers.join('、')) || '';
     // 汇报人：优先用页面识别的当前登录人，其次保留原值
     rp.reporter = d.operator || (state.report && state.report.reporter) || '';
     rp.startDate=viewDay()||todayStr(); rp.endDate=viewDay()||todayStr(); rp.reportTime=nowTime();
@@ -8254,7 +8562,7 @@ OWB_CHANGELOG_END */
     /* ★同步到钉钉表单共享存储：当天工时文本全文，按日期+租户追加（不覆盖别的租户/日期） */
     try{
       var dingTxt=buildWorklog(state.wlMode)||buildWorklog('detail');
-      var dingDay=viewDay()||todayStr(), dingTenant=rp.clientName||scopeTenant()||'';
+      var dingDay=viewDay()||todayStr(), dingTenant=rp.clientName||viewTenant()||'';
       var added=dingPushWorklog(dingDay, dingTenant, dingTxt);
       if(added) toast('已同步到钉钉待提交队列：'+dingDay+' · '+(dingTenant||'未命名'));
     }catch(e){}
@@ -8266,7 +8574,7 @@ OWB_CHANGELOG_END */
     state.generated=true;
     switchTab('report');
     toast('已生成：'+(d.ok?('页面统计 '+d.total+' 条'+(d.incomplete?'（未取全）':'')):'登记 '+rs.length+' 条')
-      +(scopeTenant()?' · 门户 '+scopeTenant():'')+(d.operator?' · 运维 '+d.operator:''));
+      +(viewTenant()?' · 门户 '+viewTenant():'')+(d.operator?' · 运维 '+d.operator:''));
   }
 
   /* ============ 配置 ⇄ 数据 ============ */
@@ -8516,6 +8824,7 @@ OWB_CHANGELOG_END */
 
   /* ============ Tab ============ */
   function switchTab(name){
+    try{ closePortalPicker(); }catch(e){}
     sr.querySelectorAll('.owb-tab').forEach(function(b){ b.classList.toggle('active', b.dataset.tab===name); });
     ['reg','worklog','report'].forEach(function(k){ S('owb-p-'+k).classList.toggle('active', k===name); });
     var bd=sr.querySelector('.owb-body'); if(bd) bd.scrollTop=0;
@@ -8539,7 +8848,7 @@ OWB_CHANGELOG_END */
       var hcIn=S('owb-hourcap'), hcBtn=S('owb-hourcap-apply');
       function applyHourCap(){
         var rs0=dayScoped();
-        var cust=scopeTenant()||((rs0[0]||{}).customer||'');
+        var cust=viewTenant()||((rs0[0]||{}).customer||'');
         var day=viewDay()||todayStr();
         if(!cust){ toast('先进入门户或先登记一条记录，再设置当日总时长'); return; }
         var v=hcIn.value.trim();
@@ -8898,6 +9207,26 @@ OWB_CHANGELOG_END */
 
     /* 客户群反馈卡片事件 */
     try{ cfBind(); }catch(e){}
+    /* 门户选择面板：点列表项切换门户；点面板外收起 */
+    var ppEl=S('owb-pp');
+    if(ppEl) ppEl.onclick=function(e){
+      var t=e.target;
+      while(t && t!==ppEl && (!t.tagName || t.tagName!=='BUTTON')) t=t.parentNode;
+      if(!t || t===ppEl) return;
+      if(t.id==='owb-pp-refresh'||t.id==='owb-pp-set') return;
+      if(t.getAttribute('data-pp-all')==='1'){ pickPortal('','',true); return; }
+      if(t.getAttribute('data-pp-login')==='1'){ pickPortal('', scopeTenant(), false); return; }
+      var pnm=t.getAttribute('data-pp-name')||'';
+      if(pnm) pickPortal(t.getAttribute('data-pp-tid')||'', pnm, false);
+    };
+    try{
+      if(sr) sr.addEventListener('click', function(e){
+        if(!PP_OPEN) return;
+        var pp=S('owb-pp'); if(!pp || pp.contains(e.target)) return;
+        if(e.target && e.target.id==='owb-pp-btn') return;
+        closePortalPicker();
+      }, true);
+    }catch(e){}
 
     // 油猴菜单
     if(typeof GM_registerMenuCommand==='function' && !window.__OWB_MENU_REG){
@@ -9183,6 +9512,7 @@ OWB_CHANGELOG_END */
     if(document.getElementById('owb-root') && sr) return false;
     mountRoot(); bind();
     CF_FB_SIG='';
+    try{ closePortalPicker(); }catch(e){}
     refreshAll();
     try{ startMonitor(); }catch(e){}
     if(pageState.open){
