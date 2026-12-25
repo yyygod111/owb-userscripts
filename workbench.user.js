@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.118
+// @version      1.14.119
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号；同时统计客户群反馈问题
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -31,6 +31,13 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.119": {
+    "date": "2026-12-25",
+    "summary": "自动生成/一键拉取日报时，把需要客户侧协助的问题（未解决且责任侧为客户侧，含运行报错、客户群反馈、待客户反馈）同步登记进「客户待办事项」。",
+    "items": [
+      {"tag":"新增","title":"客户待办自动登记","desc":"日报待办不再只认「待客户反馈」状态；所有未解决且责任侧为「待贵方负责人处理」的运行报错与群反馈都会带店铺/具体原因写入客户待办事项，与处理记录并存，按店铺+内容去重，已结案不重复进待办；工单与实在侧问题不进待办。"}
+    ]
+  },
   "1.14.118": {
     "date": "2026-12-25",
     "summary": "任务报错按两大责任侧拆分：工单归「实在智能侧处理」，运行报错与客户群反馈中涉及店铺信息/权限的一律归「待贵方负责人处理」，贯穿卡片、报错明细、日报与工时文本。",
@@ -804,8 +811,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.118';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.118'; }
+      return v?String(v):'1.14.119';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.119'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -8784,26 +8791,45 @@ OWB_CHANGELOG_END */
   /* 从一批登记记录生成「客户待办 + 运维处理记录」。
      一键拉取按钮与「一键生成日报」共用，保证两处文案完全一致。 */
   function buildIssuesAndTodos(rs){
-    var todos=[], issues=[];
+    var todos=[], issues=[], tseen={};
+    /* ★需要客户侧协助的问题（待客户反馈，或责任侧=客户侧且未解决）都要进「客户待办事项」，
+       和处理记录同时存在，方便直接把待办发给客户负责人；已结案的不重复进待办。 */
+    function addTodo(o){
+      if(!o || !o.content) return;
+      var k=String(o.shop||'')+'|'+String(o.content||'').slice(0,120);
+      if(tseen[k]) return;
+      tseen[k]=1; todos.push(o);
+    }
+    function needClientTodo(r, st, sv){
+      return !stResolved(st) && (st==='待客户反馈' || sv===SIDE_CLIENT);
+    }
     (rs||[]).forEach(function(r){
-      var st=r.status||'处理中';
+      var st=r.status||'处理中', sv=sideOf(r);
       if(r.kind==='feedback'){
         var fbr=r.feedback||{}, fbName=(cfGroupBrand(fbr.group_name)||r.taskName||'客户群')
           +(fbr.sender_name?(' · '+fbr.sender_name):'');
-        issues.push({category:'客户反馈',name:shortName(fbName),reason:riskLine(r),
-                     tagStatus:toTag(st),kind:'feedback',taskType:'',side:sideOf(r),sideLabel:sideLabel(sideOf(r))});
+        var fbDetail=riskLine(r)||String(r.content||'');
+        issues.push({category:'客户反馈',name:shortName(fbName),reason:fbDetail,
+                     tagStatus:toTag(st),kind:'feedback',taskType:'',side:sv,sideLabel:sideLabel(sv)});
+        if(needClientTodo(r, st, sv)){
+          addTodo({shop:cfGroupBrand(fbr.group_name)||r.taskName||r.customer||'',
+                   content:'客户群反馈：'+fbDetail, side:sv, sideLabel:sideLabel(sv)});
+        }
         return;
       }
-      if(st==='待客户反馈') todos.push({shop:r.customer||'',content:(r.risk||r.content||''),side:sideOf(r),sideLabel:sideLabel(sideOf(r))});
-      else{
-        var reason=[]; var rl=riskLine(r); if(rl) reason.push(rl);
-        /* 自动记录的内容是「计划+失败列」，名字里已经带了，不再重复塞进详情 */
-        if(!r.auto && r.content && r.content!==r.risk) reason.push(r.content);
-        var nm=r.auto?((r.taskName||'')+(r.taskShop?(' · '+r.taskShop):''))
-             :(r.kind==='ticket'?String(r.content||'').replace(/^\[工单\]\s*/,''):(r.content||r.customer||''));
-        issues.push({category:guessCat(r),name:shortName(nm||r.customer||''),reason:reason.join('；'),
-                     tagStatus:toTag(st), kind:kindOf(r), taskType:(kindOf(r)==='运维'?taskTypeOf(r):''),
-                     side:sideOf(r), sideLabel:sideLabel(sideOf(r))});
+      var reason=[]; var rl=riskLine(r); if(rl) reason.push(rl);
+      /* 自动记录的内容是「计划+失败列」，名字里已经带了，不再重复塞进详情 */
+      if(!r.auto && r.content && r.content!==r.risk) reason.push(r.content);
+      var nm=r.auto?((r.taskName||'')+(r.taskShop?(' · '+r.taskShop):''))
+           :(r.kind==='ticket'?String(r.content||'').replace(/^\[工单\]\s*/,''):(r.content||r.customer||''));
+      issues.push({category:guessCat(r),name:shortName(nm||r.customer||''),reason:reason.join('；'),
+                   tagStatus:toTag(st), kind:kindOf(r), taskType:(kindOf(r)==='运维'?taskTypeOf(r):''),
+                   side:sv, sideLabel:sideLabel(sv)});
+      if(needClientTodo(r, st, sv)){
+        var ttl=r.auto?String(r.taskName||''):String(r.content||'').replace(/^\[工单\]\s*/,'');
+        addTodo({shop:r.taskShop||r.customer||'',
+                 content:(ttl?('「'+ttl+'」'):'')+(reason.join('；')||'需客户侧协助确认'),
+                 side:sv, sideLabel:sideLabel(sv)});
       }
     });
     /* 未解决的排前面，「已处理/已完成」按已解决计入、排后面 */
@@ -8900,7 +8926,7 @@ OWB_CHANGELOG_END */
   function renderTodos(){
     S('r-todos').innerHTML=(state.report.todos||[]).map(function(t,i){
       return '<div class="owb-item" data-i="'+i+'"><button class="owb-item-del" data-act="del-todo" data-i="'+i+'">×</button>'+
-        '<label class="owb-fld"><span>店铺名称</span><input data-todo="shop" data-i="'+i+'" value="'+esc(t.shop)+'"></label>'+
+        '<label class="owb-fld"><span>店铺名称'+(t.side?(' '+sideTagHtml(t.side)):'')+'</span><input data-todo="shop" data-i="'+i+'" value="'+esc(t.shop)+'"></label>'+
         '<label class="owb-fld"><span>具体内容</span><textarea data-todo="content" data-i="'+i+'" rows="2">'+esc(t.content)+'</textarea></label></div>';
     }).join('');
   }
