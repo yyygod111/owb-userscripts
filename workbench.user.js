@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.119
+// @version      1.14.120
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号；同时统计客户群反馈问题
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -31,6 +31,13 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.120": {
+    "date": "2026-12-25",
+    "summary": "修复同一任务同一报错跨多个日期页签重复登记的问题：自动合并为最早一条未闭环问题，避免日报、工时、客户待办重复统计。",
+    "items": [
+      {"tag":"修复","title":"跨天重复报错自动合并","desc":"巡检回看 7 天日期页签时，同一个持续失败的任务每天都会各登一条（如「页面元素可能改版」出现 3 张相同卡）。现在按「任务名 + 店铺串 + 真实报错原因（忽略日期戳）」自动合并为最早归档日的一条，合并报错明细与最近失败时间，并重新分配工时；不同报错、不同店铺、已结案或手工编辑过的记录不合并。"}
+    ]
+  },
   "1.14.119": {
     "date": "2026-12-25",
     "summary": "自动生成/一键拉取日报时，把需要客户侧协助的问题（未解决且责任侧为客户侧，含运行报错、客户群反馈、待客户反馈）同步登记进「客户待办事项」。",
@@ -811,8 +818,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.119';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.119'; }
+      return v?String(v):'1.14.120';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.120'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -8326,6 +8333,57 @@ OWB_CHANGELOG_END */
     return true;
   }
 
+  /* ★跨天重复报错合并：同一个任务、同一店铺串、同一个真实报错原因，
+     在连续几天的日期页签里会被各登记一条（本周「页面元素可能改版」就重复了 3 条）。
+     它们其实是同一个还没闭环的问题，合并到最早那条，保留最早归档日、补齐明细与最近失败时间，
+     避免工时、日报和待办把同一个报错算三遍。用户手工编辑过的记录不参与合并。 */
+  function dedupeSameIssue(idx){
+    var groups={}, order=[], removed=0;
+    function coreOf(r){
+      var ei=r.errItems||[];
+      var arr=[];
+      for(var i=0;i<ei.length;i++){ var w=String((ei[i]&&ei[i].why)||'').trim(); if(w) arr.push(w); }
+      var s=arr.length?arr.sort().join('|'):(errReason(r.err)||String(r.risk0||r.risk||'').trim());
+      return String(s)
+        .replace(/[（(]\s*20\d{2}[-/.年]\d{1,2}[-/.月]\d{1,2}日?\s*(?:[~～至\-—]\s*20?\d{2}[-/.年]\d{1,2}[-/.月]\d{1,2}日?)?\s*[）)]/g,'')
+        .replace(/（\d{4}-\d{2}-\d{2}[^）]*）/g,'')
+        .replace(/\s+/g,'').slice(0,180);
+    }
+    (state.records||[]).forEach(function(r){
+      if(!r || !r.auto || r.edited || stResolved(r.status) || !loginScope(r)) return;
+      var nm=String(r.taskName||'').trim();
+      if(!nm) return;
+      var core=coreOf(r);
+      if(!core) return;
+      var k=nm+'|'+core;
+      if(!groups[k]){ groups[k]=[]; order.push(k); }
+      groups[k].push(r);
+    });
+    order.forEach(function(k){
+      var arr=groups[k];
+      if(arr.length<2) return;
+      arr.sort(function(a,b){
+        var da=String(a.runDay||a.tabDay||'').slice(0,10), db=String(b.runDay||b.tabDay||'').slice(0,10);
+        if(da!==db) return da<db?-1:1;
+        return num(a.createdAt)-num(b.createdAt);
+      });
+      var keep=arr[0], sa=String(keep.taskShop||'').trim();
+      for(var i=1;i<arr.length;i++){
+        var dup=arr[i], sb=String(dup.taskShop||'').trim();
+        if(sa && sb && sa!==sb && sa.indexOf(sb)<0 && sb.indexOf(sa)<0) continue;
+        keep.errItems=mergeErrItems(keep.errItems,dup.errItems);
+        if(!keep.err && dup.err) keep.err=dup.err;
+        keep.lastFailAt=Math.max(num(keep.lastFailAt),num(dup.lastFailAt));
+        var kd=String(keep.runDay||'').slice(0,10), dd=String(dup.runDay||'').slice(0,10);
+        if(dd && kd && dd<kd) keep.runDay=dd;
+        var p=state.records.indexOf(dup);
+        if(p>=0){ state.records.splice(p,1); removed++; }
+      }
+    });
+    if(removed){ if(idx) idxRebuild(idx); saveRecordsSoon(); }
+    return removed;
+  }
+
   /* 该任务恢复成功 → 把登记的状态改成「已处理」 */
   function monResolve(row, dayOverride, strictSameDay, idx){
     var tk=row.tk||row.key;
@@ -8448,6 +8506,8 @@ OWB_CHANGELOG_END */
       if(cols.length) { if(monRegister(row, d, arc, idx)) added++; }
       else { if(monResolve(row, arc, undefined, idx)) fixed++; }
     });
+    /* ★连续几天同一报错只算一个未闭环问题：合并已存在的跨天重复卡 */
+    var merged=dedupeSameIssue(idx);
     /* ★兜底结案（严格）：只认「今天页签、且确实两列成功」的行；历史回看行一律不参与，
        同一任务今天还有运行/失败行也不结案——绝不能把没跑完/仍失败的任务误标已处理。 */
     try{
@@ -8520,16 +8580,20 @@ OWB_CHANGELOG_END */
     saveMon();
     /* 新登记的随机工时可能把该客户当天撑过 2 小时，统一压一次。
        本批没新增也没结案时记录集没变、分配结果必然一样，跳过整轮重算（以前每 60 秒都算）。 */
-    var cap=(added||fixed) ? capHoursByCustomer() : {changed:false, warn:[]};
-    if(added||fixed||cap.changed){
+    var cap=(added||fixed||merged) ? capHoursByCustomer() : {changed:false, warn:[]};
+    if(added||fixed||merged||cap.changed){
       saveRecordsSoon();
       try{ renderRecords(); renderWorklog(); }catch(e){}
       try{
-        toast(added?('⚠ 自动登记 '+added+' 条失败任务'+(fixed?('，恢复 '+fixed+' 条'):'')):(fixed?('✓ '+fixed+' 条任务已恢复，已改为「已处理」'):''));
+        var msgs=[];
+        if(added) msgs.push('⚠ 自动登记 '+added+' 条失败任务');
+        if(fixed) msgs.push('✓ '+fixed+' 条任务已恢复，已改为「已处理」');
+        if(merged) msgs.push('已合并 '+merged+' 条重复报错');
+        if(msgs.length) toast(msgs.join('；'));
       }catch(e){}
     }
     try{ monRender(); }catch(e){}
-    return {added:added, fixed:fixed, capped:cap.changed, warn:cap.warn};
+    return {added:added, fixed:fixed, merged:merged, capped:cap.changed, warn:cap.warn};
   }
 
   /* 诊断：报错抓不到时点一下，把复制到的内容发我，能直接定位表格结构 */
