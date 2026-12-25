@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.116
+// @version      1.14.117
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号；同时统计客户群反馈问题
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -31,6 +31,15 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.117": {
+    "date": "2026-12-25",
+    "summary": "专项治理 60 秒巡检/拉取报错登记时页面卡顿：巡检记录查重索引化、作用域判断缓存、整包写存储合并、门户/身份识别降频、报错明细请求收敛、卡片渲染缓存。",
+    "items": [
+      {"tag":"优化","title":"巡检不再全表重扫","desc":"每 60 秒巡检时今天页签 + 最多 10 天历史回看上千行，以前每行都全量遍历 900+ 条记录、每条还做 tnSame 正则（每轮数百万次操作）导致页面卡几秒。现在一轮只建一次 taskKey/taskName 索引，查重/结案 O(1)；inScope/loginScope 按「门户+租户串」缓存结果；成功行兜底结案按任务名分桶；没新增没恢复时不再重算全员工时分配。"},
+      {"tag":"优化","title":"不再反复整包写存储 / 重复识别门户","desc":"巡检改记录时以前每条都 JSON.stringify 全量 900+ 条同步写 GM 存储（每条几十 ms）；现在 120ms 合并成一轮一次，离开页面/关闭前立即落盘。巡检不再每轮 detectIdentity 全扫 localStorage、也不再每轮读整页 body.innerText 识别门户（portalProbe 已维护，且只读页头小容器 textContent）；planMap 重分类只在映射或记录数变化时才跑。"},
+      {"tag":"优化","title":"拉报错与渲染变轻","desc":"报错详情 work/result 每次返回 500 条减到 200、每个任务最多试 4 个 work；同一失败接口行 2 分钟内不重复拉；纯接口行不再扫 DOM。登记列表卡片按变化字段缓存 HTML、整列内容没变不重写 innerHTML；页面运行统计面板同内容不重绘；行失败列判断结果缓存。"}
+    ]
+  },
   "1.14.116": {
     "date": "2026-12-24",
     "summary": "「看全部门户」改成可选择门户：顶部切换门户弹层，调用本地监控服务的门户清单/切换/运行概览接口，并支持按所选门户查看登记、工时、工单与客户反馈。",
@@ -787,8 +796,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.116';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.116'; }
+      return v?String(v):'1.14.117';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.117'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -1979,7 +1988,7 @@ OWB_CHANGELOG_END */
   /* 给失败行补「具体报错」：
      ① 行内属性/隐藏文案 ② 全页文本池（含隐藏的预渲染 tooltip）
      ③ 悬停浮层 ④ 点击抽屉/弹层（读完自动关闭） */
-  var ERR_TRY={};
+  var ERR_TRY={}, ERR_API_TRY={};   /* 接口行的报错补拉单独 2 分钟节流（不与 DOM 行的 5 分钟共用） */
   function enrichErrors(rows, cb, maxN){
     var need=[];
     (rows||[]).forEach(function(r){
@@ -2024,8 +2033,13 @@ OWB_CHANGELOG_END */
 
     /* 接口直读的行没有页面 DOM，也不该去 hover/点击你的表格——
        改走门户自己的「运行详情 → 运行结果」接口，按天把失败原因读出来 */
-    /* 每轮巡检最多补 3 条接口行：以前最多 8 条串行多请求，页面卡、接口也慢 */
-    var apiRows=need.filter(function(r){ return !r.err && r.api && r.jobUuid; }).slice(0,3);
+    /* 每轮巡检最多补 3 条接口行；同一行 2 分钟内不重复拉（以前每 60 秒对同一批失败任务重复发多请求） */
+    var apiRows=need.filter(function(r){
+      if(r.err || !r.api || !r.jobUuid) return false;
+      var t=ERR_API_TRY[r.tk||r.key]||0;
+      return Date.now()-t>=2*60*1000;
+    }).slice(0,3);
+    apiRows.forEach(function(r){ ERR_API_TRY[r.tk||r.key]=Date.now(); });
     var todo=need.filter(function(r){ return !r.err && !r.api; });
     function afterApi(){
       if(!apiRows.length){ wrap(); return; }
@@ -2116,7 +2130,7 @@ OWB_CHANGELOG_END */
       LAST_ERR_BACKFILL=Date.now();
       var todo=(state.records||[]).filter(function(r){
         /* ★不能要求必须有 jobUuid：老记录/从 DOM 登记的可能没存，用任务名也能找回（下面 findJobUuidByName） */
-        if(!r || !r.auto || !inScope(r) || r.errItemsSynced) return false;
+        if(!r || !r.auto || !loginScope(r) || r.errItemsSynced) return false;
         if(!r.jobUuid && !r.taskName) return false;
         /* 没报错文本的 → 补报错；有报错但没结构化明细的 → 补明细（折叠卡片要用） */
         return !r.err || !(r.errItems && r.errItems.length);
@@ -2144,7 +2158,7 @@ OWB_CHANGELOG_END */
         });
       });
       chain.then(function(){
-        if(changed){ try{ storeSet(KEY_R,state.records); }catch(e){} try{ renderRecords(); renderWorklog(); }catch(e){} }
+        if(changed){ saveRecordsSoon(); try{ renderRecords(); renderWorklog(); }catch(e){} }
         if(cb) cb();
       },function(){ if(cb) cb(); });
       return;
@@ -2282,7 +2296,7 @@ OWB_CHANGELOG_END */
          否则这条记录会先显示在今天，要等 10 分钟后才纠正，看着就像「怎么抓都在今天」。 */
       if(!urgent && Date.now()-LAST_FIRST_BACKFILL<FIRST_BACKFILL_TTL){ if(cb) cb(); return; }
       var todo=(state.records||[]).filter(function(r){
-        return r && r.auto && inScope(r) &&
+        return r && r.auto && loginScope(r) &&
                (r.jobUuid || r.taskName) && !FIRST_DAY_SYNCED[r.id];
       }).slice(0,6);
       if(!todo.length){ if(cb) cb(); return; }
@@ -2323,7 +2337,7 @@ OWB_CHANGELOG_END */
         });
       });
       chain.then(function(){
-        if(changed){ try{ storeSet(KEY_R,state.records); }catch(e){} try{ renderRecords(); renderWorklog(); }catch(e){} }
+        if(changed){ saveRecordsSoon(); try{ renderRecords(); renderWorklog(); }catch(e){} }
         if(cb) cb();
       },function(){ if(cb) cb(); });
     }catch(e){ if(cb) cb(); }
@@ -2839,6 +2853,7 @@ OWB_CHANGELOG_END */
           || m.map['n'+String(r.jobName||r.taskName||'')];
     return jobTypeToTaskType(jt);
   }
+  var LAST_RECLASS_AT=-1, LAST_RECLASS_N=-1;
   function reclassifyFromPlanMap(m){
     var changed=false;
     try{
@@ -2849,7 +2864,7 @@ OWB_CHANGELOG_END */
         if(r.planType!==t){ r.planType=t; changed=true; }
         if(r.taskType!==t){ r.taskType=t; changed=true; }
       });
-      if(changed) storeSet(KEY_R,state.records);
+      if(changed) saveRecordsSoon();
     }catch(e){}
     return changed;
   }
@@ -2906,7 +2921,7 @@ OWB_CHANGELOG_END */
     if(!label) label=matchRunStatus(ftxt)||'运行中';
     return {ftxt:ftxt, stxt:stxt, label:label};
   }
-  var PAST_HIST_CACHE={}, PAST_HIST_TTL=3*60*1000;
+  var PAST_HIST_CACHE={}, PAST_HIST_TTL=8*60*1000;
   function jobApiScan(cb){
     var c=jobCtx();
     if(!c.tok || !c.code){ if(cb) cb(null); return; }
@@ -2948,7 +2963,7 @@ OWB_CHANGELOG_END */
         if(bd && bd!==day && !seenDay[bd]){ seenDay[bd]=1; pastDays.push(bd); }
       }
       (state.records||[]).forEach(function(r){
-        if(!r || !r.auto || !inScope(r) || stResolved(r.status)) return;
+        if(!r || !r.auto || !loginScope(r) || stResolved(r.status)) return;
         var rd=String(r.runDay||'').slice(0,10);
         if(!rd || rd===day || seenDay[rd]) return;
         var diff=(baseMs-new Date(rd+'T00:00:00').getTime())/86400000;
@@ -3014,16 +3029,31 @@ OWB_CHANGELOG_END */
       });
       /* 历史日补拉的行：塞进同一个列表交给巡检处理，但只用于结案，不登记新失败（带 histDay 标记） */
       (res.histRows||[]).forEach(function(row){ rowList.push(row); });
-      try{ if(reclassifyFromPlanMap(res.pm)){ renderRecords(); renderWorklog(); } }catch(e){}
+      /* 计划分类：计划映射没换、记录数也没变就不重复全表重分类（以前每 60 秒遍历全部记录） */
+      try{
+        var pmAt=(res.pm&&res.pm.at)||0, recN=(state.records||[]).length;
+        if(pmAt!==LAST_RECLASS_AT || recN!==LAST_RECLASS_N){
+          var rcl=reclassifyFromPlanMap(res.pm);
+          LAST_RECLASS_AT=pmAt; LAST_RECLASS_N=(state.records||[]).length;
+          if(rcl){ renderRecords(); renderWorklog(); }
+        }
+      }catch(e){}
       var pt=res.total||cnt, incomplete=(cnt<pt);
       var out={ ok:cnt>0, total:pt, pageTotal:pt, rows:cnt, success:sc, running:rc, pending:pc,
         failed:incomplete?fc:Math.max(fc,pt-sc-rc-pc-fc), incomplete:incomplete,
         rowList:rowList, statusBreak:br, explicitFailed:fc, via:'api', diag:'',
         msg:'接口直读 '+cnt+(pt?('/'+pt):'')+' 条运行记录（未翻动页面）' };
       try{
-        var docs=[document], id=detectIdentity(docs);
-        out.tenant=portalFromDom(docs)||id.tenant||scopeTenant()||'';
-        out.operator=id.operator||(state.portal&&state.portal.operator)||'';
+        /* ★每 60 秒巡检不再重扫 localStorage / 整页 DOM 来识别门户：portalProbe 已每 15 秒维护 state.portal；
+           只有还没识别到人才兜底扫一次（以前每轮 jobApiScan 都 detectIdentity，卡顿尖峰来源之一）。 */
+        var tn0=(state.portal&&state.portal.tenant)||'', op0=(state.portal&&state.portal.operator)||'';
+        if(!tn0 || !op0){
+          var docs=[document], id=detectIdentity(docs);
+          tn0=portalFromDom(docs)||id.tenant||tn0||'';
+          op0=id.operator||op0||'';
+        }
+        out.tenant=tn0||scopeTenant()||'';
+        out.operator=op0||'';
         if(out.tenant) portalApply(out.tenant,out.operator);
       }catch(e){}
       if(cb) cb(out);
@@ -3185,7 +3215,7 @@ OWB_CHANGELOG_END */
               wu=String(wu||'').trim();
               if(!wu || result || doneWorks[wu]) return Promise.resolve();
               doneWorks[wu]=1;
-              return post('/frameWorkPortal/opt/qymall/1.0.0/work/result/new',{isProcess:'N',status:0,pageNo:1,pageSize:500,workUuid:wu})
+              return post('/frameWorkPortal/opt/qymall/1.0.0/work/result/new',{isProcess:'N',status:0,pageNo:1,pageSize:200,workUuid:wu})
                 .then(function(b2){
                   if(result) return;
                   var list=(((b2&&b2.output)||{}).result)||(b2&&b2.result)||[];
@@ -3196,8 +3226,10 @@ OWB_CHANGELOG_END */
                 }).catch(function(){});
             }
             var p=Promise.resolve();
-            direct.forEach(function(wu){ p=p.then(function(){ return tryWork(wu); }); });
-            orders.forEach(function(eo){
+            /* 每个任务最多试 4 个 workUuid / 4 个执行单、每个执行单最多 4 个 work：
+               以前 detail 返回多条记录时会把所有 work 逐个 result 请求（每个几百条 JSON 解析），主线程卡顿 */
+            direct.slice(0,4).forEach(function(wu){ p=p.then(function(){ return tryWork(wu); }); });
+            orders.slice(0,4).forEach(function(eo){
               p=p.then(function(){
                 if(result) return;
                 return post('/frameWorkPortal/opt/qymall/1.0.0/job/record/work/list',{exeOrderUuid:eo})
@@ -3206,7 +3238,7 @@ OWB_CHANGELOG_END */
                     /* 失败 work 优先，其余兜底 */
                     var sorted=ws.slice().sort(function(a,b){ return (Number(b&&b.rpaStatus)===3?1:0)-(Number(a&&a.rpaStatus)===3?1:0); });
                     var q=Promise.resolve();
-                    sorted.forEach(function(w){
+                    sorted.slice(0,4).forEach(function(w){
                       q=q.then(function(){ return tryWork(w&&w.workUuid?(String(w.workUuid).trim()):''); });
                     });
                     return q;
@@ -3420,7 +3452,8 @@ OWB_CHANGELOG_END */
         for(var i=0;i<store.length;i++){
           var k=store.key(i); var v=store.getItem(k); if(!v) continue;
           if(v.length>20000) continue;
-          if(/[\{\[]/.test(v)){
+          /* ★只解析可能装着「租户/登录人」的 JSON（以前对所有含 {/[ 的项都 JSON.parse+遍历，每 15 秒卡一次） */
+          if(/[\{\[]/.test(v) && /tenant|user|login|account|nick|realName|company|corp|orgName|employee|staff|dept|shop/i.test(k+'\n'+v)){
             try{
               var o=JSON.parse(v);
               var queue=[o]; var guard=0;
@@ -3489,23 +3522,44 @@ OWB_CHANGELOG_END */
   }
   function scopeTenant(){ return (state.portal && state.portal.tenant) || ''; }
   /* 当前查看的门户：默认跟登录门户一致；在「切换门户」里选了别的门户时临时查看该门户的本地记录 */
+  var _vtKey=null, _vtVal='';
   function viewTenant(){
-    if(state.viewPortal){
-      var lg=scopeTenant();
-      if(!lg || !tnSame(state.viewPortal, lg)) return state.viewPortal;
-    }
-    return scopeTenant();
+    var vp=state.viewPortal||'', lg=scopeTenant();
+    var key=vp+'|'+lg;
+    if(key===_vtKey) return _vtVal;
+    _vtKey=key;
+    _vtVal=(vp && (!lg || !tnSame(vp, lg))) ? vp : lg;
+    return _vtVal;
   }
   function recTenant(r){ return r ? (r.tenant || r.customer || '') : ''; }
 
-  /* 当前作用域：默认只看当前查看的门户；选「全部门户」时才汇总所有门户 */
+  /* ★作用域判断缓存：巡检一轮要对 900+ 条记录做几万次 inScope，
+     以前每次都 tnSame(两次 tnNorm 正则) → 页面卡好几秒。按「目标门户 + 记录上的租户串」缓存结果。 */
+  var _inScopeT='', _inScopeMap={};
   function inScope(r){
     if(state.scopeAll) return true;
     var t=viewTenant();
     if(!t) return true;
     var rt=recTenant(r);
     if(!rt) return true;
-    return tnSame(rt, t);
+    if(t!==_inScopeT){ _inScopeT=t; _inScopeMap={}; }
+    var v=_inScopeMap[rt];
+    if(v===undefined){ v=_inScopeMap[rt]=tnSame(rt,t); }
+    return v;
+  }
+  /* 登录门户作用域：自动巡检/登记/结案永远针对当前登录门户的数据，
+     不受「切换门户」临时查看别的门户影响（否则查看别家时自动巡检会乱登记）。 */
+  var _loginScopeT='', _loginScopeMap={};
+  function loginScope(r){
+    if(state.scopeAll) return true;
+    var t=scopeTenant();
+    if(!t) return true;
+    var rt=recTenant(r);
+    if(!rt) return true;
+    if(t!==_loginScopeT){ _loginScopeT=t; _loginScopeMap={}; }
+    var v=_loginScopeMap[rt];
+    if(v===undefined){ v=_loginScopeMap[rt]=tnSame(rt,t); }
+    return v;
   }
   function scopedRecords(){ return (state.records||[]).filter(inScope); }
   function otherScopeCount(){
@@ -3821,21 +3875,38 @@ OWB_CHANGELOG_END */
     return true;
   }
 
-  /* 门户名兜底：页面顶部/侧栏写了「当前客户：xxx」时直接取 */
+  /* 门户名兜底：页面顶部/侧栏写了「当前客户：xxx」时直接取。
+     ★以前每次读整页 body.innerText（大表页面强制整页布局，每 15 秒卡一下）：
+       现在先读页头/侧栏小容器的 textContent（不触发布局），读不到才退回 innerText，并缓存 8 秒。 */
+  var PF_CACHE={key:'',at:0,val:''};
   function portalFromDom(docs){
     var pats=[/当前(?:客户|门户|租户|企业|商家)[：:\s]+([^\s|｜/]{2,30})/,
               /(?:切换|选择)(?:到)?(?:客户|门户|租户)[：:\s]+([^\s|｜/]{2,30})/];
-    for(var d=0; d<(docs||[]).length; d++){
-      var dd=docs[d];
-      if(!dd || !dd.body) continue;
-      var bt='';
-      try{ bt=(dd.body.innerText||'').slice(0,5000); }catch(e){ continue; }
+    function scan(txt){
       for(var p=0; p<pats.length; p++){
-        var m=pats[p].exec(bt);
+        var m=pats[p].exec(txt);
         if(m && m[1] && !/切换|选择|全部|请选择/.test(m[1])) return m[1];
       }
+      return '';
     }
-    return '';
+    var ck=location.href;
+    if(PF_CACHE.key===ck && Date.now()-PF_CACHE.at<8000) return PF_CACHE.val;
+    var val='';
+    for(var d=0; d<(docs||[]).length && !val; d++){
+      var dd=docs[d];
+      if(!dd || !dd.body) continue;
+      try{
+        var els=dd.querySelectorAll('header,.el-header,.ant-layout-header,aside,.el-aside,.el-menu,[class*=header],[class*=topbar],[class*=navbar],[class*=sidebar],[class*=menu]');
+        var lim=Math.min(els.length, 8);
+        for(var ei=0; ei<lim && !val; ei++){
+          var tx2=els[ei].textContent||'';
+          if(tx2.length<20000) val=scan(tx2);
+        }
+      }catch(e){}
+      if(!val){ try{ val=scan(String(dd.body.innerText||'').slice(0,5000)); }catch(e){} }
+    }
+    PF_CACHE={key:ck,at:Date.now(),val:val||''};
+    return PF_CACHE.val;
   }
 
   var portalTimer=null, portalBusy=false;
@@ -4635,7 +4706,7 @@ OWB_CHANGELOG_END */
       pool=pool.filter(function(t){ return tkTenantHit(t, ten0); });
     }
     (state.records||[]).forEach(function(r){
-      if(!r || stResolved(r.status) || !inScope(r)) return;
+      if(!r || stResolved(r.status) || !loginScope(r)) return;
       var t=null;
       try{ t=matchTicket(r, pool); }catch(e){ t=null; }
       if(!t) return;
@@ -5006,7 +5077,7 @@ OWB_CHANGELOG_END */
       if(!cfg.allCustomers && ten && !cfHitTenant(it,ten)) return;
       if(cfUpsertRecord(it,day)) added++;
     });
-    if(added){ try{ storeSet(KEY_R,state.records); }catch(e){} try{ capHoursByCustomer(); }catch(e){} }
+    if(added){ saveRecordsSoon(); try{ capHoursByCustomer(); }catch(e){} }
     try{ renderFeedback(); }catch(e){}
     if(cb) cb(added);
     return added;
@@ -5147,6 +5218,24 @@ OWB_CHANGELOG_END */
 
   /* ============ 数据模型 ============ */
   var KEY_R='records_v1', KEY_RP='report_v1';
+  /* ★记录存储合并写入：巡检一轮可能改十几条记录，以前每条都 JSON.stringify 全部 900+ 条同步写 GM 存储
+     （每次几十 ms 阻塞主线程）。自动路径改用 saveRecordsSoon 合并成一轮一次；用户操作/离开页面立即落盘。 */
+  var __recSaveT=0;
+  function saveRecordsSoon(){
+    if(__recSaveT) return;
+    __recSaveT=setTimeout(function(){
+      __recSaveT=0;
+      try{ storeSet(KEY_R,state.records); }catch(e){}
+    }, 120);
+  }
+  function saveRecordsNow(){
+    if(__recSaveT){ try{ clearTimeout(__recSaveT); }catch(e){} __recSaveT=0; }
+    try{ storeSet(KEY_R,state.records); }catch(e){}
+  }
+  try{
+    window.addEventListener('pagehide', function(){ if(__recSaveT) saveRecordsNow(); });
+    window.addEventListener('beforeunload', function(){ if(__recSaveT) saveRecordsNow(); });
+  }catch(e){}
   function defReport(){
     return { clientName:'',reporter:'',startDate:todayStr(),endDate:todayStr(),reportTime:nowTime(),
       systemStatus:'normal',dimension:'任务',total:0,success:0,running:0,pending:0,intercept:0,
@@ -7271,10 +7360,55 @@ OWB_CHANGELOG_END */
   }
 
   /* ============ 登记列表（只列当前门户） ============ */
+  /* ★卡片级缓存：巡检登记/结案会频繁 renderRecords，以前每次都给全部卡片重跑
+     contentText/riskLine/errItemsHtml（含正则）并整列重建 DOM。按变化字段签名缓存单卡 HTML，
+     整列 HTML 没变就不再写 innerHTML。 */
+  var REC_CARD_CACHE=new Map(), LAST_REC_LIST_HTML='';
+  function recCardSig(r){
+    var ei=r.errItems||[];
+    return [r.kind||'', r.status||'', r.hours||'', r.hoursManual?1:0, r.note||'', r.resolvedAt||0,
+      r.risk||'', r.err||'', ei.length,
+      ei.length?((ei[0].shop||'')+'|'+(ei[0].why||'').slice(0,24)+'|'+(ei[ei.length-1].why||'').slice(0,24)):'',
+      r.content||'', r.category||'', r.taskType||'', r.worktype||'', r.customer||'',
+      r.ticket||'', r.ticketStatus||'', r.auto?1:0, r.taskShop||'', r.taskName||'',
+      (r.feedback&&r.feedback.status)||''].join('|');
+  }
+  function recCardHtml(r){
+    var sig=recCardSig(r), id=String(r.id||'');
+    var hit=REC_CARD_CACHE.get(id);
+    if(hit && hit.sig===sig) return hit.html;
+    var risk=riskLine(r);
+    var isTk=r.kind==='ticket', isFb=r.kind==='feedback';
+    var html='<div class="owb-card" data-id="'+esc(r.id)+'" data-jobuuid="'+esc(r.jobUuid||'')+'" data-created="'+esc(r.createdAt||'')+'">'+
+      '<div class="owb-card-top"><span class="owb-cust">'+esc(r.customer||'未命名')+'</span>'+
+      (isFb?'<span class="owb-badge" style="background:#f5f3ff;color:#6d28d9">客户反馈</span>'
+           :isTk?'<span class="owb-badge" style="background:#eef2ff;color:#4338ca">工单</span>'
+           :'<span class="owb-badge">'+esc(r.worktype||'运维')+'</span>')+
+      (r.auto?'<span class="owb-badge" style="background:#fef2f2;color:#b91c1c">自动</span>'
+            :isFb?'':(isTk?'<span class="owb-badge" style="background:#f0fdf4;color:#15803d">人工</span>':''))+
+      ((isTk||isFb)?'':taskTypeBadge(taskTypeOf(r)))+
+      (isTk
+        ? (r.ticketStatus?'<span class="owb-badge" style="background:#eef2ff;color:#4338ca">'+esc(r.ticketStatus)+'</span>':'')
+        : (r.ticket?'<span class="owb-badge" style="background:#eef2ff;color:#4338ca" title="'+esc(r.ticket)+'">工单'+(r.ticketStatus?(' · '+esc(r.ticketStatus)):'')+'</span>':''))+
+      '<span class="owb-hours" title="点工时数字手动调整；你改的这条会锁定，其余任务自动重新分配，合计仍等于当天总时长">工时 '+
+        '<input class="owb-hours-in" type="number" min="0.1" step="0.1" value="'+fmtHours(r.hours)+'" data-id="'+esc(r.id||'')+'" title="手动调整工时(小时)"> h'+
+        (r.hoursManual?'<b style="font-size:10px;color:#b45309">·手填</b>':'')+'</span></div>'+
+      '<div class="owb-content">'+esc(contentText(r)||'（未填工作内容）')+'</div>'+
+      ((r.auto && !r.err)?('<div class="owb-err miss">'+(r.ticket?'已关联工单「'+(r.ticket.length>18?r.ticket.slice(0,18)+'…':r.ticket)+'」，但工单里也没有「错误详情」· 点「编辑」可手填':'点「编辑」可手填失败原因，或点「诊断」把结果发我')+'</div>'):'')+
+      (risk?'<div class="owb-risk">'+esc(risk)+'</div>':'')+
+      errItemsHtml(r)+
+      (displayNote(r)?'<div class="owb-risk" style="background:#eef7f2;border-color:#cfeade;color:#0f7a59">'+esc(displayNote(r))+'</div>':'')+
+      '<div class="owb-card-foot"><select class="owb-st owb-st-pick owb-st-'+esc(r.status)+'" data-st="'+esc(r.status)+'" title="点这里改处理状态（选项与日报一致）">'+statusOptions(r.status)+'</select>'+
+      '<span class="owb-cat">'+esc(r.category)+'</span><span class="owb-ops">'+
+      '<button class="edit">编辑</button><button class="del">删除</button></span></div></div>';
+    REC_CARD_CACHE.set(id,{sig:sig,html:html});
+    if(REC_CARD_CACHE.size>800){ try{ REC_CARD_CACHE.delete(REC_CARD_CACHE.keys().next().value); }catch(e){} }
+    return html;
+  }
   function renderRecords(){
     var list=S('owb-list'), empty=S('owb-empty'), all=dayScoped(), rs=filterRecords(all), d=viewDay();
     if(!all.length){
-      list.innerHTML='';
+      list.innerHTML=''; LAST_REC_LIST_HTML='';
       empty.style.display='flex';
       var ot=otherScopeCount();
       var allN=scopedRecords().length;
@@ -7290,39 +7424,18 @@ OWB_CHANGELOG_END */
       }
     }
     else if(!rs.length){
-      list.innerHTML='';
+      list.innerHTML=''; LAST_REC_LIST_HTML='';
       empty.style.display='flex';
       empty.innerHTML='<div>🔎</div><b>这个分类下没有记录</b><span>点下面的按钮看全部 '+all.length+' 条</span>'
         +'<button class="owb-mini pri" id="owb-filter-clear" style="margin-top:7px">查看全部</button>';
     }
     else{
       empty.style.display='none';
-      list.innerHTML=rs.slice().reverse().map(function(r){
-        var risk=riskLine(r);
-        var isTk=r.kind==='ticket', isFb=r.kind==='feedback';
-        return '<div class="owb-card" data-id="'+esc(r.id)+'" data-jobuuid="'+esc(r.jobUuid||'')+'" data-created="'+esc(r.createdAt||'')+'">'+
-          '<div class="owb-card-top"><span class="owb-cust">'+esc(r.customer||'未命名')+'</span>'+
-          (isFb?'<span class="owb-badge" style="background:#f5f3ff;color:#6d28d9">客户反馈</span>'
-               :isTk?'<span class="owb-badge" style="background:#eef2ff;color:#4338ca">工单</span>'
-               :'<span class="owb-badge">'+esc(r.worktype||'运维')+'</span>')+
-          (r.auto?'<span class="owb-badge" style="background:#fef2f2;color:#b91c1c">自动</span>'
-                :isFb?'':(isTk?'<span class="owb-badge" style="background:#f0fdf4;color:#15803d">人工</span>':''))+
-          ((isTk||isFb)?'':taskTypeBadge(taskTypeOf(r)))+
-          (isTk
-            ? (r.ticketStatus?'<span class="owb-badge" style="background:#eef2ff;color:#4338ca">'+esc(r.ticketStatus)+'</span>':'')
-            : (r.ticket?'<span class="owb-badge" style="background:#eef2ff;color:#4338ca" title="'+esc(r.ticket)+'">工单'+(r.ticketStatus?(' · '+esc(r.ticketStatus)):'')+'</span>':''))+
-          '<span class="owb-hours" title="点工时数字手动调整；你改的这条会锁定，其余任务自动重新分配，合计仍等于当天总时长">工时 '+
-            '<input class="owb-hours-in" type="number" min="0.1" step="0.1" value="'+fmtHours(r.hours)+'" data-id="'+esc(r.id||'')+'" title="手动调整工时(小时)"> h'+
-            (r.hoursManual?'<b style="font-size:10px;color:#b45309">·手填</b>':'')+'</span></div>'+
-          '<div class="owb-content">'+esc(contentText(r)||'（未填工作内容）')+'</div>'+
-          ((r.auto && !r.err)?('<div class="owb-err miss">'+(r.ticket?'已关联工单「'+(r.ticket.length>18?r.ticket.slice(0,18)+'…':r.ticket)+'」，但工单里也没有「错误详情」· 点「编辑」可手填':'点「编辑」可手填失败原因，或点「诊断」把结果发我')+'</div>'):'')+
-          (risk?'<div class="owb-risk">'+esc(risk)+'</div>':'')+
-          errItemsHtml(r)+
-          (displayNote(r)?'<div class="owb-risk" style="background:#eef7f2;border-color:#cfeade;color:#0f7a59">'+esc(displayNote(r))+'</div>':'')+
-          '<div class="owb-card-foot"><select class="owb-st owb-st-pick owb-st-'+esc(r.status)+'" data-st="'+esc(r.status)+'" title="点这里改处理状态（选项与日报一致）">'+statusOptions(r.status)+'</select>'+
-          '<span class="owb-cat">'+esc(r.category)+'</span><span class="owb-ops">'+
-          '<button class="edit">编辑</button><button class="del">删除</button></span></div></div>';
-      }).join('');
+      var rv=rs.slice().reverse(), parts=[];
+      for(var ri=0; ri<rv.length; ri++) parts.push(recCardHtml(rv[ri]));
+      var full=parts.join('');
+      /* 内容没变就不重设 innerHTML：避免每次巡检新增/结案都整列重建 45+ 张卡片 DOM */
+      if(full!==LAST_REC_LIST_HTML){ list.innerHTML=full; LAST_REC_LIST_HTML=full; }
     }
     /* 状态统计：已解决 / 未解决（待处理、处理中、待客户反馈也要算进来） */
     var st=recStats(all), line=S('owb-open-stat');
@@ -7582,13 +7695,16 @@ OWB_CHANGELOG_END */
   }
 
   /* ============ 抓取统计 → 显示 ============ */
+  var __scrapeSig='';
   function renderScrapeInfo(d){
     var box=S('owb-scrape-info'); if(!box) return;
     if(!d){
+      __scrapeSig='';
       box.innerHTML='<div style="color:#94a3b8;line-height:2">还没抓取<br>点右上角「↻ 重新抓取」直读运行记录接口的状态<br>（不翻页、不点击页面，全天一次取全）</div>';
       return;
     }
     if(!d.ok){
+      __scrapeSig='';
       box.innerHTML='<div style="color:#f59e0b;font-weight:600">⚠ '+esc(d.msg)+'</div>'
         +(d.apiErr?('<div style="font-size:11px;margin-top:6px;color:#b45309">'+esc(d.apiErr)+'（页面在前台时只读当前页、不翻动你的页面；切到后台会自动翻页补全）</div>'):'')
         +'<div style="font-size:11px;margin-top:8px;line-height:1.7">请打开「计划中心」页面再抓取，或手动填写统计。</div>'
@@ -7619,6 +7735,10 @@ OWB_CHANGELOG_END */
       cards.push('<div style="background:#f7f9fc;border:1px solid #eef1f6;border-radius:6px;padding:9px 4px;text-align:center" title="'+esc(k)+' '+n+' 条">'+
         '<div style="font-size:10px;color:'+c+'">'+esc(k)+'</div><div style="font-size:19px;font-weight:700;color:'+c+'">'+n+'</div></div>');
     });
+    /* 同一批统计不重复重建右侧面板 DOM（每 60 秒巡检都调一次） */
+    var sisig=[d.total,d.rows,d.pageTotal,d.via||'',d.incomplete?1:0,d.success,d.running,d.pending,d.failed,d.tenant||'',d.operator||'',JSON.stringify(br||{})].join('|');
+    if(sisig===__scrapeSig) return;
+    __scrapeSig=sisig;
     box.innerHTML=idLine+pageLine
       +'<div style="font-size:10px;color:#94a3b8;margin-bottom:5px">按门户运行状态汇总（共 '+stKeys.length+' 种）</div>'
       +'<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(76px,1fr));gap:7px;margin-bottom:10px">'+cards.join('')+'</div>'
@@ -7780,12 +7900,19 @@ OWB_CHANGELOG_END */
     scopedRecords().forEach(function(r){
       var day=recDayOf(r)||dayOf(r.createdAt)||'';
       var c=r.customer||'未命名';
+      var nc=tnNorm(c);
       var cell=null;
       for(var i=0;i<groups.length;i++){
-        if(groups[i].day===day && tnSame(groups[i].names[0],c)){ cell=groups[i]; break; }
+        var g=groups[i];
+        if(g.day!==day) continue;
+        for(var ni2=0;ni2<g.norms.length;ni2++){
+          var nb=g.norms[ni2];
+          if(nc && nb && (nc===nb || (nc.length>=3 && nb.length>=3 && (nc.indexOf(nb)>=0 || nb.indexOf(nc)>=0)))){ cell=g; break; }
+        }
+        if(cell) break;
       }
-      if(!cell){ cell={day:day, names:[], recs:[]}; groups.push(cell); }
-      if(cell.names.indexOf(c)<0) cell.names.push(c);
+      if(!cell){ cell={day:day, names:[], norms:[], recs:[]}; groups.push(cell); }
+      if(cell.names.indexOf(c)<0){ cell.names.push(c); cell.norms.push(nc); }
       cell.recs.push(r);
     });
     var changed=false, warn=[];
@@ -7825,7 +7952,7 @@ OWB_CHANGELOG_END */
         if(num(r.hours)!==v){ r.hours=String(v); changed=true; }
       });
     });
-    if(changed){ try{ storeSet(KEY_R,state.records); }catch(e){} }
+    if(changed){ saveRecordsSoon(); }
     return {changed:changed, warn:warn};
   }
 
@@ -7851,12 +7978,54 @@ OWB_CHANGELOG_END */
   /* dayOverride：指定按哪天查重；anyDay=true 时不看日期，只找同任务未结案记录。
      归档日规则改成「第一次跑完那天」后，同一任务跨天的失败要合并、并纠正归档日，
      所以登记查重用 anyDay，找出同任务那条再决定要不要把 runDay 调早。 */
-  function autoOpen(tk, row, dayOverride, anyDay){
+  /* ★巡检批量索引（解决每 60 秒巡检页面卡顿）：
+     一轮巡检 rows 里有今天 + 最多 10 天历史回看 ≈ 上千行，以前每行都要从头遍历
+     state.records（当前 900+ 条）、每条还做 tnSame 正则 → 每轮几十万~几百万次操作。
+     现在每轮只建一次索引（taskKey / taskName 分桶 + 记录位置），查重/结案 O(1)~O(几条)；
+     候选顺序按记录原始位置倒序（最新优先），与原「从后往前遍历」完全一致。 */
+  function idxAdd(idx, r, pos){
+    if(!idx || !r || !r.auto) return;
+    idx.all.push(r);
+    if(pos!==undefined && idx.pos) idx.pos.set(r,pos);
+    var tk=String(r.taskKey||'');
+    if(tk){ var a=idx.byKey[tk]; if(!a) a=idx.byKey[tk]=[]; a.push(r); }
+    var nm=String(r.taskName||'').trim();
+    if(nm){ var b=idx.byName[nm]; if(!b) b=idx.byName[nm]=[]; b.push(r); }
+  }
+  function idxBuild(){
+    var idx={all:[], byKey:{}, byName:{}, pos:new Map()};
+    (state.records||[]).forEach(function(r,i){ if(r && r.auto) idxAdd(idx,r,i); });
+    return idx;
+  }
+  function idxRebuild(idx){
+    idx.all=[]; idx.byKey={}; idx.byName={}; idx.pos=new Map();
+    (state.records||[]).forEach(function(r,i){ if(r && r.auto) idxAdd(idx,r,i); });
+  }
+  function idxCandidates(idx, tk, name){
+    if(!idx) return [];
+    var out=[], seen=new Map();
+    function pushList(arr){
+      if(!arr) return;
+      for(var i=0;i<arr.length;i++){
+        var x=arr[i];
+        if(!x || seen.has(x)) continue;
+        seen.set(x,1); out.push(x);
+      }
+    }
+    pushList(idx.byKey[String(tk||'')]);
+    if(name) pushList(idx.byName[String(name||'').trim()]);
+    /* 倒序 = 最新优先（与原从后往前遍历一致） */
+    out.sort(function(a,b){ return (idx.pos.get(b)||0)-(idx.pos.get(a)||0); });
+    return out;
+  }
+  function autoOpen(tk, row, dayOverride, anyDay, idx){
     var day=String(dayOverride||'').slice(0,10)||rowDay(row);
-    for(var i=state.records.length-1;i>=0;i--){
-      var r=state.records[i];
+    /* ① 同 taskKey（未结案、同门户、同天；anyDay 时不看日期） */
+    var list1=idx ? (idx.byKey[String(tk||'')]||[]) : state.records;
+    for(var i=list1.length-1;i>=0;i--){
+      var r=list1[i];
       if(!r || !r.auto || r.taskKey!==tk) continue;
-      if(!inScope(r)) continue;
+      if(!loginScope(r)) continue;
       if(stResolved(r.status)) continue;
       var rd=String(r.runDay||'').slice(0,10);
       if(!anyDay && rd && rd!==day) continue;
@@ -7870,9 +8039,10 @@ OWB_CHANGELOG_END */
          按它精确匹配既能合并同一任务、又不会误并同一店铺下的不同计划。 */
       var nm=String(row.name||row.taskName||'').trim();
       if(nm){
-        for(var k=state.records.length-1;k>=0;k--){
-          var y=state.records[k];
-          if(!y || !y.auto || !inScope(y) || stResolved(y.status)) continue;
+        var list2=idx ? (idx.byName[nm]||[]) : state.records;
+        for(var k=list2.length-1;k>=0;k--){
+          var y=list2[k];
+          if(!y || !y.auto || !loginScope(y) || stResolved(y.status)) continue;
           if(String(y.taskName||'').trim()!==nm) continue;
           var yd=String(y.runDay||'').slice(0,10);
           if(!anyDay && yd && yd!==day) continue;
@@ -7880,9 +8050,10 @@ OWB_CHANGELOG_END */
         }
       }
       /* 兜底2：只兼容「第N行」这种占位任务名的老记录（taskKey 仍须精确相等） */
-      for(var j=state.records.length-1;j>=0;j--){
-        var x=state.records[j];
-        if(!x || !x.auto || !inScope(x) || stResolved(x.status)) continue;
+      var list3=idx ? (idx.byKey[String(tk||'')]||[]) : state.records;
+      for(var j=list3.length-1;j>=0;j--){
+        var x=list3[j];
+        if(!x || !x.auto || !loginScope(x) || stResolved(x.status)) continue;
         if(x.taskKey!==tk || !/^第\d+行$/.test(String(x.taskName||''))) continue;
         var xd=String(x.runDay||'').slice(0,10);
         if(!anyDay && xd && xd!==day) continue;
@@ -7891,12 +8062,26 @@ OWB_CHANGELOG_END */
     }
     return null;
   }
-  function autoAny(tk, day, name, sameDayOnly){
+  function autoAny(tk, day, name, sameDayOnly, idx){
     function hit(r){
-      if(!r || !r.auto || !inScope(r)) return false;
+      if(!r || !r.auto || !loginScope(r)) return false;
       if(r.taskKey===tk) return true;
       /* 店铺串变化导致 taskKey 不同时，用完整计划名兜底（同 autoOpen） */
       return !!name && String(r.taskName||'').trim()===String(name||'').trim();
+    }
+    if(idx){
+      var cand=idxCandidates(idx, tk, name);
+      for(var a=0;a<cand.length;a++){
+        var ra=cand[a];
+        if(!hit(ra)) continue;
+        var rda=String(ra.runDay||'').slice(0,10);
+        if(day && rda && rda!==day) continue;
+        return ra;
+      }
+      if(day && !sameDayOnly){
+        for(var b=0;b<cand.length;b++){ if(hit(cand[b])) return cand[b]; }
+      }
+      return null;
     }
     for(var i=state.records.length-1;i>=0;i--){
       var r=state.records[i];
@@ -7915,21 +8100,27 @@ OWB_CHANGELOG_END */
     return null;
   }
 
-  /* 一条行数据里哪些列失败了（两列分别看，不按整行） */
+  /* 一条行数据里哪些列失败了（两列分别看，不按整行）。
+     结果缓存在临时行对象上：enrichErrors 与 monProcessRows 每轮都要对上千行各判一次。 */
   function rowFailCols(row){
     if(!row) return [];
+    if(row._fcols) return row._fcols;
+    var out;
     /* 页面没列名、只有整行状态时的兜底 */
-    if(row.merged) return colKind(row.ftxt)==='fail'?['任务状态']:[];
-    var cols=judgeCols(row.ftxt, row.stxt).failCols;
-    /* 「待运行」但带失败次数角标（接口 fileCollectionErrorCount>0）：之前失败过、还在排队重试，
-       属于没闭环的问题，要登记。页面统计仍按「待运行」显示，不动门户那边的数字。 */
-    if(!cols.length && Number(row.ec)>0 && row.st!=='success') return ['取数执行'];
-    return cols;
+    if(row.merged) out=(colKind(row.ftxt)==='fail'?['任务状态']:[]);
+    else{
+      var cols=judgeCols(row.ftxt, row.stxt).failCols;
+      /* 「待运行」但带失败次数角标（接口 fileCollectionErrorCount>0）：之前失败过、还在排队重试，
+         属于没闭环的问题，要登记。页面统计仍按「待运行」显示，不动门户那边的数字。 */
+      out=(!cols.length && Number(row.ec)>0 && row.st!=='success') ? ['取数执行'] : cols;
+    }
+    try{ row._fcols=out; }catch(e){}
+    return out;
   }
 
   /* 新失败 → 登记一条问题；已登记过则刷新时间与失败列。
      archiveDay = 这条任务「第一次真正跑完」的日期（成功/失败都算），优先用它归档。 */
-  function monRegister(row, d, archiveDay){
+  function monRegister(row, d, archiveDay, idx){
     var tk=row.tk||row.key;
     var cols=rowFailCols(row);
     if(!cols.length) return false;
@@ -7938,8 +8129,9 @@ OWB_CHANGELOG_END */
        沿用最早那条，绝不因为今天新建一次运行就把失败登记到今天。 */
     if(!runDay){
       var earliest='';
-      (state.records||[]).forEach(function(x){
-        if(!x || !x.auto || x.taskKey!==tk || !inScope(x)) return;
+      var ePool=(idx && idx.byKey[String(tk||'')]) ? idx.byKey[String(tk||'')] : (state.records||[]);
+      ePool.forEach(function(x){
+        if(!x || !x.auto || x.taskKey!==tk || !loginScope(x)) return;
         var rd=String(x.runDay||'').slice(0,10);
         if(rd && (!earliest || rd<earliest)) earliest=rd;
       });
@@ -7953,7 +8145,7 @@ OWB_CHANGELOG_END */
        找到后把归档日纠正到第一次跑完那天，不重复建。 */
     /* ★只在同一天页签内查重：绝不跨天抓前一天/后一天的记录（那会把前一天任务搬进今天） */
     /* 同一天页签内查重（每个日期页签的失败各自登记到当天） */
-    var exist=autoOpen(tk, row, runDay, false);
+    var exist=autoOpen(tk, row, runDay, false, idx);
     if(exist){
       exist.lastFailAt=Date.now();
       var changed=false;
@@ -7994,7 +8186,7 @@ OWB_CHANGELOG_END */
         if(mergedEI.length!==(exist.errItems||[]).length){ exist.errItems=mergedEI; changed=true; }
       }
       if(changed){
-        try{ storeSet(KEY_R,state.records); }catch(e){}
+        saveRecordsSoon();
         state.monitor.fails=(state.monitor.fails||[]).slice(0,19);
         state.monitor.fails.unshift({ t:nowTime(), name:(row.name||'')+(row.shop?('· '+row.shop):''), col:col, ok:false });
       }
@@ -8002,13 +8194,13 @@ OWB_CHANGELOG_END */
     }
     /* 防轰炸：同一任务 30 分钟内刚结过案又失败 → 复用原记录标为「复发」，不新增。
        限定同一天，避免拿前几天结案的记录把今天的新失败吞掉。 */
-    var prev=autoAny(tk, runDay, row.name);
+    var prev=autoAny(tk, runDay, row.name, false, idx);
     if(prev && prev.resolvedAt && (Date.now()-prev.resolvedAt)<30*60*1000){
       prev.status='处理中'; prev.note=''; prev.resolvedAt=0;
       if(prev.risk0) prev.risk=prev.risk0;
       if(row.err) prev.err=row.err;
       prev.lastFailAt=Date.now(); prev.reopen=(prev.reopen||0)+1;
-      try{ storeSet(KEY_R,state.records); }catch(e){}
+      saveRecordsSoon();
       state.monitor.fails=(state.monitor.fails||[]).slice(0,19);
       state.monitor.fails.unshift({ t:nowTime(), name:(row.name||'')+(row.shop?('· '+row.shop):''), col:cols.join('+')+' 复发', ok:false });
       return false;
@@ -8033,7 +8225,8 @@ OWB_CHANGELOG_END */
     rec.risk0=rec.risk;
     rec.taskType=detectTaskType(rec);
     state.records.push(rec);
-    try{ storeSet(KEY_R,state.records); }catch(e){}
+    if(idx) idxAdd(idx, rec, state.records.length-1);
+    saveRecordsSoon();
     state.monitor.found=(state.monitor.found||0)+1;
     state.monitor.fails=(state.monitor.fails||[]).slice(0,19);
     state.monitor.fails.unshift({ t:nowTime(), name:(row.name||'')+(row.shop?('· '+row.shop):''), col:col, ok:false });
@@ -8041,18 +8234,19 @@ OWB_CHANGELOG_END */
   }
 
   /* 该任务恢复成功 → 把登记的状态改成「已处理」 */
-  function monResolve(row, dayOverride, strictSameDay){
+  function monResolve(row, dayOverride, strictSameDay, idx){
     var tk=row.tk||row.key;
     /* dayOverride = 日期页签日期：历史页签的成功只结「那一天」的失败记录 */
     var dOverride=String(dayOverride||'').slice(0,10);
-    var r=autoOpen(tk, row, dOverride||undefined);
+    var r=autoOpen(tk, row, dOverride||undefined, undefined, idx);
     /* ★今天的成功行要结昨天/前天的失败：同一任务、同一店铺，找最近一条还没结案的自动记录。
        strictSameDay=true（历史页签）才严格限同一天；今天页签的成功放宽到 rd<=当天，
        否则「很早就失败、今天恢复」的记录永远关不掉。 */
     if(!r){
       var day=dOverride||rowDay(row), latestMs=-1;
-      (state.records||[]).forEach(function(x){
-        if(!x || !x.auto || x.taskKey!==tk || !inScope(x) || stResolved(x.status)) return;
+      var c1=idx ? (idx.byKey[String(tk||'')]||[]) : (state.records||[]);
+      c1.forEach(function(x){
+        if(!x || !x.auto || x.taskKey!==tk || !loginScope(x) || stResolved(x.status)) return;
         var rd=String(x.runDay||'').slice(0,10);
         if(rd && day && rd>day) return;              /* 不结未来的记录 */
         if(strictSameDay && dOverride && rd && rd!==dOverride) return; /* 历史页签：只认同一天 */
@@ -8063,9 +8257,11 @@ OWB_CHANGELOG_END */
     /* 计划名兜底（店铺串变化导致 taskKey 不同）：同样按天放宽/严格 */
     if(!r && row.name){
       var day2=dOverride||rowDay(row), latest2=-1;
-      (state.records||[]).forEach(function(x){
-        if(!x || !x.auto || !inScope(x) || stResolved(x.status)) return;
-        if(String(x.taskName||'').trim()!==String(row.name||'').trim()) return;
+      var nm2=String(row.name||'').trim();
+      var c2=idx ? (idx.byName[nm2]||[]) : (state.records||[]);
+      c2.forEach(function(x){
+        if(!x || !x.auto || !loginScope(x) || stResolved(x.status)) return;
+        if(String(x.taskName||'').trim()!==nm2) return;
         var rd=String(x.runDay||'').slice(0,10);
         if(rd && day2 && rd>day2) return;
         if(strictSameDay && dOverride && rd && rd!==dOverride) return;
@@ -8083,7 +8279,7 @@ OWB_CHANGELOG_END */
     r.resolvedAt=Date.now();
     r.note='已恢复：'+dayOf(Date.now())+' '+nowTime()+'（自动结案）';
     r.risk=(r.risk0||r.risk||'')+'；已于 '+dayOf(Date.now())+' '+nowTime()+' 恢复成功';
-    try{ storeSet(KEY_R,state.records); }catch(e){}
+    saveRecordsSoon();
     state.monitor.resolved=(state.monitor.resolved||0)+1;
     state.monitor.fails=(state.monitor.fails||[]).slice(0,19);
     state.monitor.fails.unshift({ t:nowTime(), name:(row.name||'')+(row.shop?('· '+row.shop):''), col:'已恢复', ok:true });
@@ -8094,6 +8290,9 @@ OWB_CHANGELOG_END */
   var JUST_ADDED_FIRST=0;                    /* 本次巡检是否新登记了失败（供收尾 urgent 拉首次运行日） */
   function monProcessRows(rows, d){
     var added=0, fixed=0;
+    /* ★一轮巡检只建一次索引（taskKey/taskName 分桶）：以前每行都全表遍历 900+ 条记录 + tnSame 正则，
+       今天行 + 最多 10 天历史回看 ≈ 上千行 × 900 条 → 每 60 秒卡好几秒。 */
+    var idx=idxBuild();
     /* ★归档日 = 取数宝门户日期页签里该任务所属的那一天，即查询参数 dateTime（row.tabDay）。
        判断「任务属于哪天」的唯一依据：它出现在哪个日期页签下。
        行里的「最近运行开始时间」会被重试覆盖（12-14 的任务今天重试显示 12-15），绝不能用来归档。
@@ -8108,47 +8307,53 @@ OWB_CHANGELOG_END */
            - 成功的行 → 只结案「同一天」的失败记录（不跨天误结案）；
            - 失败的行 → 同任务已有记录就把归档日往更早改（第一次运行日期），没有才补登。 */
         var rd=arc;
-        if(!cols.length){ if(monResolve(row, String(row.tabDay||row.histDay||'').slice(0,10)||rd, true)) fixed++; }
+        if(!cols.length){ if(monResolve(row, String(row.tabDay||row.histDay||'').slice(0,10)||rd, true, idx)) fixed++; }
         else{
           /* ① 当天已有记录 → 归当天，不动其他天的记录 */
-          var old=autoAny(tk, rd, row.name, true);
+          var old=autoAny(tk, rd, row.name, true, idx);
           if(old){
             var od=String(old.runDay||'').slice(0,10);
             if(rd && od!==rd){
               old.runDay=rd;
-              try{ storeSet(KEY_R,state.records); }catch(e){}
+              saveRecordsSoon();
             }
           }
           else{
             /* ② 当天没有，但有一条没存页签、日期错位的同任务老记录（如被错搬到 11-17）→ 挪到当天 */
             var legacy=null;
-            (state.records||[]).forEach(function(x){
-              if(legacy || !x || !x.auto || !inScope(x)) return;
-              if(x.tabDay) return;
-              if(x.taskKey!==tk && String(x.taskName||'').trim()!==String(row.name||'').trim()) return;
-              legacy=x;
-            });
+            var lc=idxCandidates(idx, tk, row.name), lnm=String(row.name||'').trim();
+            for(var li=lc.length-1; li>=0; li--){
+              var x=lc[li];
+              if(!x || !x.auto || !loginScope(x)) continue;
+              if(x.tabDay) continue;
+              if(x.taskKey!==tk && String(x.taskName||'').trim()!==lnm) continue;
+              legacy=x; break;
+            }
             if(legacy){
               legacy.runDay=rd; legacy.tabDay=rd;
-              try{ storeSet(KEY_R,state.records); }catch(e){}
+              saveRecordsSoon();
             }
             /* ③ 都没有 → 去掉之前从日报恢复的近似记录（名字截断/无jobUuid），再登记正式记录 */
             else{
-              for(var xi=state.records.length-1; xi>=0; xi--){
-                var xr=state.records[xi];
-                if(!xr || !xr.restored) continue;
-                if(String(xr.runDay||'').slice(0,10)!==rd) continue;
-                var xn=String(xr.taskName||'').replace(/…/g,''), rn=String(row.name||'');
-                if(xn && (rn===xn || rn.indexOf(xn)===0)){ state.records.splice(xi,1); }
-              }
-              if(monRegister(row, d, arc)) added++;
+              var removed=false, rn=String(row.name||'');
+              idx.all.forEach(function(xr){
+                if(!xr || !xr.restored) return;
+                if(String(xr.runDay||'').slice(0,10)!==rd) return;
+                var xn=String(xr.taskName||'').replace(/…/g,'');
+                if(xn && (rn===xn || rn.indexOf(xn)===0)){
+                  var pxi=state.records.indexOf(xr);
+                  if(pxi>=0){ state.records.splice(pxi,1); removed=true; }
+                }
+              });
+              if(removed) idxRebuild(idx);
+              if(monRegister(row, d, arc, idx)) added++;
             }
           }
         }
         return;
       }
-      if(cols.length) { if(monRegister(row, d, arc)) added++; }
-      else { if(monResolve(row, arc)) fixed++; }
+      if(cols.length) { if(monRegister(row, d, arc, idx)) added++; }
+      else { if(monResolve(row, arc, undefined, idx)) fixed++; }
     });
     /* ★兜底结案（严格）：只认「今天页签、且确实两列成功」的行；历史回看行一律不参与，
        同一任务今天还有运行/失败行也不结案——绝不能把没跑完/仍失败的任务误标已处理。 */
@@ -8177,28 +8382,33 @@ OWB_CHANGELOG_END */
         }
         return false;
       }
+      /* 今天成功的行按任务名分桶：结案时只查同名桶，不再 900 条 × okRows 双重循环 */
+      var okByName={};
+      okRows.forEach(function(ok){ (okByName[ok.name]||(okByName[ok.name]=[])).push(ok); });
       /* ★纠正误结：之前被自动结案、但今天该任务实际在运行/待运行/失败 → 恢复「处理中」 */
       if(Object.keys(notOk).length){
-        (state.records||[]).forEach(function(rec){
-          if(!rec || !rec.auto || !inScope(rec) || !stResolved(rec.status)) return;
+        idx.all.forEach(function(rec){
+          if(!rec || !rec.auto || !loginScope(rec) || !stResolved(rec.status)) return;
           if(!/自动结案/.test(String(rec.note||''))) return;
           var nmx=String(rec.taskName||'').trim();
           if(!nmx || !notOk[nmx]) return;
           rec.status='处理中'; rec.resolvedAt=0;
           rec.note=''; rec.reopened=(rec.reopened||0)+1;
           if(rec.risk0) rec.risk=rec.risk0;
-          try{ storeSet(KEY_R,state.records); }catch(e){}
+          saveRecordsSoon();
         });
       }
       if(okRows.length){
-        (state.records||[]).forEach(function(rec){
-          if(!rec || !rec.auto || stResolved(rec.status) || !inScope(rec)) return;
+        idx.all.forEach(function(rec){
+          if(!rec || !rec.auto || stResolved(rec.status) || !loginScope(rec)) return;
           var nm=String(rec.taskName||'').trim();
           if(!nm || notOk[nm]) return;            /* 今天还没跑完/还失败 → 不结 */
+          var bucket=okByName[nm];
+          if(!bucket) return;
           var hit=false;
-          for(var oi=0;oi<okRows.length;oi++){
-            var ok=okRows[oi];
-            if(ok.name===nm && (ok.tk===rec.taskKey || shopHit(rec.taskShop, ok.shop))){ hit=true; break; }
+          for(var oi=0;oi<bucket.length;oi++){
+            var ok=bucket[oi];
+            if(ok.tk===rec.taskKey || shopHit(rec.taskShop, ok.shop)){ hit=true; break; }
           }
           if(!hit) return;
           rec.status='已处理';
@@ -8206,7 +8416,7 @@ OWB_CHANGELOG_END */
           rec.note='已恢复：'+dayOf(Date.now())+' '+nowTime()+'（自动结案）';
           rec.risk=(rec.risk0||rec.risk||'')+'；已于 '+dayOf(Date.now())+' '+nowTime()+' 恢复成功';
           fixed++;
-          try{ storeSet(KEY_R,state.records); }catch(e){}
+          saveRecordsSoon();
           state.monitor.resolved=(state.monitor.resolved||0)+1;
         });
       }
@@ -8215,9 +8425,11 @@ OWB_CHANGELOG_END */
     state.monitor.lastAt=Date.now();
     state.monitor.lastRows=(rows||[]).length;
     saveMon();
-    /* 新登记的随机工时可能把该客户当天撑过 2 小时，统一压一次 */
-    var cap=capHoursByCustomer();
+    /* 新登记的随机工时可能把该客户当天撑过 2 小时，统一压一次。
+       本批没新增也没结案时记录集没变、分配结果必然一样，跳过整轮重算（以前每 60 秒都算）。 */
+    var cap=(added||fixed) ? capHoursByCustomer() : {changed:false, warn:[]};
     if(added||fixed||cap.changed){
+      saveRecordsSoon();
       try{ renderRecords(); renderWorklog(); }catch(e){}
       try{
         toast(added?('⚠ 自动登记 '+added+' 条失败任务'+(fixed?('，恢复 '+fixed+' 条'):'')):(fixed?('✓ '+fixed+' 条任务已恢复，已改为「已处理」'):''));
@@ -9512,6 +9724,7 @@ OWB_CHANGELOG_END */
     if(document.getElementById('owb-root') && sr) return false;
     mountRoot(); bind();
     CF_FB_SIG='';
+    try{ LAST_REC_LIST_HTML=''; }catch(e){}
     try{ closePortalPicker(); }catch(e){}
     refreshAll();
     try{ startMonitor(); }catch(e){}
