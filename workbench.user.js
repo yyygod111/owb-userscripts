@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.125
+// @version      1.14.126
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号；同时统计客户群反馈问题
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -31,6 +31,13 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.126": {
+    "date": "2026-12-26",
+    "summary": "「页面运行统计」改为先秒显上次成功结果、后台静默刷新最新数据，面板不再空屏等待门户接口。",
+    "items": [
+      {"tag":"优化","title":"缓存秒显 + 后台静默刷新","desc":"门户 /job/record/new 首页自身响应就要十几秒时，即使全部并发也无法再压缩等待。现在抓取一开始就把上次成功统计立即渲染出来，并标「↻ 正在后台刷新最新统计（当前显示上次结果）」，新结果到了再自动覆盖并更新日报，面板实现秒开。"}
+    ]
+  },
   "1.14.125": {
     "date": "2026-12-26",
     "summary": "统计结果一到就立刻渲染并停掉等待倒计时，报错明细/首次运行日补抓改为后台进行，界面不再空屏等十几秒。",
@@ -855,8 +862,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.125';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.125'; }
+      return v?String(v):'1.14.126';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.126'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -7885,7 +7892,7 @@ OWB_CHANGELOG_END */
         +(d.diag?('<div style="font-size:11px;margin-top:8px;color:#94a3b8;line-height:1.7;word-break:break-all;white-space:pre-line">诊断：'+esc(d.diag)+'</div>'):'');
       return;
     }
-    var idLine='';
+    var idLine=d.__stale?'<div style="font-size:11px;color:#2563eb;margin-bottom:8px">↻ 正在后台刷新最新统计（当前显示上次结果）…</div>':'';
     if(d.tenant||d.operator){
       idLine='<div style="font-size:11px;color:#64748b;margin-bottom:8px">识别到：'
         +(d.tenant?('门户 <b style="color:#334155">'+esc(d.tenant)+'</b>'):'')
@@ -7910,7 +7917,7 @@ OWB_CHANGELOG_END */
         '<div style="font-size:10px;color:'+c+'">'+esc(k)+'</div><div style="font-size:19px;font-weight:700;color:'+c+'">'+n+'</div></div>');
     });
     /* 同一批统计不重复重建右侧面板 DOM（每 60 秒巡检都调一次） */
-    var sisig=[d.total,d.rows,d.pageTotal,d.via||'',d.incomplete?1:0,d.success,d.running,d.pending,d.failed,d.tenant||'',d.operator||'',d.apiErr||'',JSON.stringify(br||{})].join('|');
+    var sisig=[d.total,d.rows,d.pageTotal,d.via||'',d.incomplete?1:0,d.success,d.running,d.pending,d.failed,d.tenant||'',d.operator||'',d.apiErr||'',d.__stale?1:0,JSON.stringify(br||{})].join('|');
     if(sisig===__scrapeSig) return;
     __scrapeSig=sisig;
     box.innerHTML=idLine+pageLine
@@ -8868,22 +8875,36 @@ OWB_CHANGELOG_END */
   function doScrape(silent, cb, opts){
     opts=opts||{};
     scraping=true; scrapeAbort=false;
-    var box=S('owb-scrape-info');
-    if(box) box.innerHTML='<div style="color:#64748b;font-size:12px">正在直读运行记录接口（不翻页、不动你的页面）…</div>';
-    var bn=S('owb-banner');
-    if(bn){ bn.className='owb-banner'; bn.innerHTML='正在直读运行记录接口（不翻页、不动你的页面）…'; }
-    var t0=Date.now(), progress=setInterval(function(){
-      var sec=Math.round((Date.now()-t0)/1000);
-      var tip='正在直读运行记录接口（不翻页、不动你的页面）… '+sec+'s';
-      if(box) box.innerHTML='<div style="color:#64748b;font-size:12px">'+tip+'</div>';
-      if(bn) bn.innerHTML=tip;
-    },1000);
+    var box=S('owb-scrape-info'), bn=S('owb-banner');
+    /* ★先秒显上次成功统计，新结果在后台静默刷新好了再覆盖：面板绝不再空屏等十几秒 */
+    var cached=state.lastScrape;
+    var showStale=!!(cached && cached.ok);
+    if(showStale){
+      try{
+        var stale={}; for(var sk in cached){ if(Object.prototype.hasOwnProperty.call(cached,sk)) stale[sk]=cached[sk]; }
+        stale.__stale=true;
+        renderScrapeInfo(stale); renderBanner(stale);
+      }catch(e){ showStale=false; }
+    }
+    var progress=null;
+    if(!showStale){
+      if(box) box.innerHTML='<div style="color:#64748b;font-size:12px">正在直读运行记录接口（不翻页、不动你的页面）…</div>';
+      if(bn){ bn.className='owb-banner'; bn.innerHTML='正在直读运行记录接口（不翻页、不动你的页面）…'; }
+      var t0=Date.now();
+      progress=setInterval(function(){
+        var sec=Math.round((Date.now()-t0)/1000);
+        var tip='正在直读运行记录接口（不翻页、不动你的页面）… '+sec+'s';
+        if(box) box.innerHTML='<div style="color:#64748b;font-size:12px">'+tip+'</div>';
+        if(bn) bn.innerHTML=tip;
+      },1000);
+    }
     scrapeAll(function(d){
-      if(scrapeAbort){ clearInterval(progress); return; }
+      if(scrapeAbort){ if(progress) clearInterval(progress); return; }
+      if(progress) clearInterval(progress);
       var finished=false;
       /* ★统计一到就立刻显示并停掉等待倒计时，不再等报错明细/首次运行日补抓完才刷新：
          那部分继续在后台跑，跑完再更新卡片与日报，界面不再空屏等十几秒。 */
-      clearInterval(progress);
+      if(progress) clearInterval(progress);
       if(d.ok){
         state.lastScrape=d; state.lastScrapeAt=Date.now();
         renderScrapeInfo(d); renderBanner(d);
