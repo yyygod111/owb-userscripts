@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.124
+// @version      1.14.125
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号；同时统计客户群反馈问题
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -31,6 +31,13 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.125": {
+    "date": "2026-12-26",
+    "summary": "统计结果一到就立刻渲染并停掉等待倒计时，报错明细/首次运行日补抓改为后台进行，界面不再空屏等十几秒。",
+    "items": [
+      {"tag":"优化","title":"先显示统计，后台补报错","desc":"doScrape 以前必须等 enrichErrors、backfillFirstRunDay、backfillErrDetails 全部跑完才 renderScrapeInfo/renderBanner，导致接口直读早已结束但面板还停在「正在直读…11s」。现在接口结果一到就立即显示统计与日报配置并停掉倒计时，报错明细继续后台补全，补完后再更新卡片与日报，功能不变、体感大幅提速。"}
+    ]
+  },
   "1.14.124": {
     "date": "2026-12-26",
     "summary": "历史日回看彻底移出主抓取等待链路，并把「页面读取」提示从橙色告警降级为普通说明：抓到数据就是正常统计，不再误报失败。",
@@ -848,8 +855,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.124';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.124'; }
+      return v?String(v):'1.14.125';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.125'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -8873,16 +8880,22 @@ OWB_CHANGELOG_END */
     },1000);
     scrapeAll(function(d){
       if(scrapeAbort){ clearInterval(progress); return; }
+      var finished=false;
+      /* ★统计一到就立刻显示并停掉等待倒计时，不再等报错明细/首次运行日补抓完才刷新：
+         那部分继续在后台跑，跑完再更新卡片与日报，界面不再空屏等十几秒。 */
+      clearInterval(progress);
+      if(d.ok){
+        state.lastScrape=d; state.lastScrapeAt=Date.now();
+        renderScrapeInfo(d); renderBanner(d);
+        if(!opts.noReport){ try{ applyScrapeToReport(d); }catch(e){} }
+        if(!silent) toast('已汇总 '+d.rows+'/'+(d.pageTotal||d.total)+' 条运行记录');
+      }
       function finish(){
-        clearInterval(progress);
+        if(finished) return; finished=true;
         scraping=false;
-        renderScrapeInfo(d);
-        renderBanner(d);
-        if(!silent) toast(d.ok ? ('已汇总 '+d.rows+'/'+(d.pageTotal||d.total)+' 条运行记录') : d.msg);
-        if(d.ok){
-          state.lastScrape=d; state.lastScrapeAt=Date.now();
-          /* 定时巡检不重建日报预览，免得你在日报页改内容时被每分钟刷一次 */
-          if(!opts.noReport){ try{ applyScrapeToReport(d); }catch(e){} }
+        if(!d.ok){
+          renderScrapeInfo(d); renderBanner(d);
+          if(!silent) toast(d.msg);
         }
         if(cb) cb(d);
       }
