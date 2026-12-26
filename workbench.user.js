@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.121
+// @version      1.14.122
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号；同时统计客户群反馈问题
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -31,6 +31,13 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.122": {
+    "date": "2026-12-26",
+    "summary": "接口直读超时提示改为明确说明「已自动改用页面读取、统计不受影响」，并把接口超时上限放宽到 60 秒、并发收敛为 3 路。",
+    "items": [
+      {"tag":"优化","title":"接口超时与兜底提示更清晰","desc":"接口直读 30 秒超时后会自动兜底读当前页 14 条数据，旧提示只说「接口直读失败」容易误以为没抓到。现在明确写「已自动改用页面读取当前页数据，下面统计不受影响」，并把超时放宽到 60 秒、分页/历史日并发从 4 路收敛到 3 路，降低被门户限流或拖慢的概率。"}
+    ]
+  },
   "1.14.121": {
     "date": "2026-12-26",
     "summary": "优化「正在直读运行记录接口」抓取耗时：分页与历史日回看改为 4 路并发，按 total 精确取页，抓取进度实时显示秒数。",
@@ -825,8 +832,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.121';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.121'; }
+      return v?String(v):'1.14.122';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.122'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -2995,7 +3002,7 @@ OWB_CHANGELOG_END */
           return j.bizData;
         });
     }
-    var timer=new Promise(function(_,rej){ setTimeout(function(){ rej(new Error('运行记录接口超时')); },30000); });
+    var timer=new Promise(function(_,rej){ setTimeout(function(){ rej(new Error('运行记录接口超时')); },60000); });
     var mapP=new Promise(function(res){ loadPlanMap(function(m){ res(m||{at:0,map:{}}); }); });
     /* 回看最近的运行日：
        1) 固定回看最近 3 天——电脑关机那几天工作台一条记录都没有，光靠「有未结案记录的日期」
@@ -3029,14 +3036,14 @@ OWB_CHANGELOG_END */
         /* 分页并发 4 路：以前 15 页一条条串行，每页 1~2 秒就是 20~30 秒 */
         var pageNums=[];
         for(var p=2;p<=needPages;p++) pageNums.push(p);
-        return mapLimit(pageNums,4,function(pg){
+        return mapLimit(pageNums,3,function(pg){
           return req(pg,true).then(function(bb){ return (bb&&bb.records)||[]; })
             .catch(function(){ return []; });
         }).then(function(chunks){
           chunks.forEach(function(ch){ if(ch) all=all.concat(ch); });
           /* 补拉历史日：只用来判断那天的失败是否已恢复，不计入今日统计。
              历史日结果 8 分钟内复用，且并发 4 路，不再一天天串行等。 */
-          return mapLimit(pastDays,4,function(hd){
+          return mapLimit(pastDays,3,function(hd){
             var hck=String(c.code||'')+'|'+hd, hc=PAST_HIST_CACHE[hck];
             var hreq=(hc && Date.now()-hc.at<PAST_HIST_TTL)
               ? Promise.resolve(hc.biz)
@@ -7841,7 +7848,7 @@ OWB_CHANGELOG_END */
         +(d.incomplete?(' <span style="color:#f59e0b">（'+(d.pageTotal-d.rows)+' 条未取到）</span>'):' <span style="color:#10b981">✓</span>')
         +'</div>'
       : '';
-    if(d.apiErr) pageLine='<div style="font-size:11px;color:#f59e0b;margin-bottom:8px">⚠ '+esc(d.apiErr)+' · 页面在前台时只读当前页、不翻动你的页面</div>'+pageLine;
+    if(d.apiErr) pageLine='<div style="font-size:11px;color:#f59e0b;margin-bottom:8px">⚠ '+esc(d.apiErr)+' · 已自动改用「页面读取」当前页数据（不翻动你的页面），下面的统计不受影响；点「重新抓取」可再试接口直读</div>'+pageLine;
     /* 门户状态下拉有 9 种，全部列出来（0 条也显示灰色），不再只报四个桶 */
     var br=d.statusBreak||{}, stKeys=RUN_STATUSES.slice();
     Object.keys(br).forEach(function(k){ if(stKeys.indexOf(k)<0) stKeys.push(k); });
@@ -7853,7 +7860,7 @@ OWB_CHANGELOG_END */
         '<div style="font-size:10px;color:'+c+'">'+esc(k)+'</div><div style="font-size:19px;font-weight:700;color:'+c+'">'+n+'</div></div>');
     });
     /* 同一批统计不重复重建右侧面板 DOM（每 60 秒巡检都调一次） */
-    var sisig=[d.total,d.rows,d.pageTotal,d.via||'',d.incomplete?1:0,d.success,d.running,d.pending,d.failed,d.tenant||'',d.operator||'',JSON.stringify(br||{})].join('|');
+    var sisig=[d.total,d.rows,d.pageTotal,d.via||'',d.incomplete?1:0,d.success,d.running,d.pending,d.failed,d.tenant||'',d.operator||'',d.apiErr||'',JSON.stringify(br||{})].join('|');
     if(sisig===__scrapeSig) return;
     __scrapeSig=sisig;
     box.innerHTML=idLine+pageLine
