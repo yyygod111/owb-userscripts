@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.126
+// @version      1.14.127
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号；同时统计客户群反馈问题
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -31,6 +31,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.127": {
+    "date": "2026-12-26",
+    "summary": "上次成功统计改为持久化缓存，刷新页面/重开工作台也能秒显；等待提示改为显示当前阶段（读第 1 页 / 分页进度）便于定位门户慢在哪。",
+    "items": [
+      {"tag":"优化","title":"统计缓存持久化","desc":"v1.14.126 的秒显只存在内存，刷新页面或切门户后丢失，所以仍会空屏等十几秒。现在把上次成功统计（去掉 rowList，仅几 KB）写入油猴存储，启动/切门户时按门户匹配恢复并标「正在后台刷新」，面板秒开。"},
+      {"tag":"优化","title":"等待阶段可见","desc":"无缓存时等待提示显示「读第 1 页 / 分页 X/N」，方便判断是门户首页慢还是分页多。"}
+    ]
+  },
   "1.14.126": {
     "date": "2026-12-26",
     "summary": "「页面运行统计」改为先秒显上次成功结果、后台静默刷新最新数据，面板不再空屏等待门户接口。",
@@ -862,8 +870,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.126';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.126'; }
+      return v?String(v):'1.14.127';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.127'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -3014,7 +3022,9 @@ OWB_CHANGELOG_END */
       for(var k=0;k<Math.min(limit,arr.length);k++) next();
     });
   }
-  function jobApiScan(cb, onHist){
+  function jobApiScan(cb, onHist, onPhase){
+    function phase(s){ try{ if(typeof onPhase==='function') onPhase(s); }catch(e){} }
+    phase('读第 1 页');
     var c=jobCtx();
     if(!c.tok || !c.code){ if(cb) cb(null); return; }
     try{ storeSet(KEY_JOB_CODE,c.code); }catch(e){}
@@ -3083,9 +3093,12 @@ OWB_CHANGELOG_END */
         /* 分页并发 4 路：以前 15 页一条条串行，每页 1~2 秒就是 20~30 秒 */
         var pageNums=[];
         for(var p=2;p<=needPages;p++) pageNums.push(p);
+        var gotPages=0;
         return mapLimit(pageNums,3,function(pg){
-          return req(pg,true).then(function(bb){ return (bb&&bb.records)||[]; })
-            .catch(function(){ return []; });
+          return req(pg,true).then(function(bb){
+            gotPages++; phase('分页 '+gotPages+'/'+pageNums.length);
+            return (bb&&bb.records)||[];
+          }).catch(function(){ gotPages++; return []; });
         }).then(function(chunks){
           chunks.forEach(function(ch){ if(ch) all=all.concat(ch); });
           /* ★历史日回看只用于判断旧失败是否恢复，完全移出主抓取等待链路：
@@ -3379,7 +3392,7 @@ OWB_CHANGELOG_END */
   }
 
   /* 跨页抓取：页面分页时自动翻页，按行指纹去重汇总全量 */
-  function scrapeAll(cb, onHist){
+  function scrapeAll(cb, onHist, onPhase){
     /* 首选：接口直读全天数据，分页也在后端完成，完全不碰你的页面 */
     if(jobApiReady()){
       jobApiScan(function(d){
@@ -3394,7 +3407,7 @@ OWB_CHANGELOG_END */
           return;
         }
         domScrapeAll(cb, d);
-      }, onHist);
+      }, onHist, onPhase);
       return;
     }
     /* 接口未就绪（没登录/不在门户页）：同样只在后台才允许 DOM 翻页 */
@@ -3970,8 +3983,8 @@ OWB_CHANGELOG_END */
       if(state.viewPortal){ state.viewPortal=''; try{ storeSet('view_portal_v1',''); }catch(e){} }
       try{ if(scraping) scrapeAbort=true; }catch(e){}
       /* 上一条门派的抓取数字/日报预览不能继续显示，否则会误当成新门户的 */
-      state.lastScrape=null; state.lastScrapeAt=0;
-      try{ renderBanner(null); renderScrapeInfo(null); }catch(e){}
+      state.lastScrape=lastScrapeLoad(t, true); state.lastScrapeAt=0;
+      try{ renderBanner(state.lastScrape); renderScrapeInfo(state.lastScrape); }catch(e){}
       if(state.report){
         state.report.clientName=t;
         state.report.total=0; state.report.success=0; state.report.running=0; state.report.pending=0; state.report.intercept=0;
@@ -5333,7 +5346,26 @@ OWB_CHANGELOG_END */
   function cfgAllText(){ return cfCfg().allCustomers?'已纳入全部客户的群反馈':'仅统计当前门户匹配的客户反馈'; }
 
   /* ============ 数据模型 ============ */
-  var KEY_R='records_v1', KEY_RP='report_v1';
+  var KEY_R='records_v1', KEY_RP='report_v1', KEY_LAST_SCRAPE='last_scrape_v1';
+  /* 上次成功统计的轻量持久化缓存（不含 rowList，几 KB）：刷新页面/重开工作台也能秒显统计 */
+  function lastScrapeSave(d){
+    try{
+      if(!d || !d.ok) return;
+      var o={at:Date.now(), ok:true, tenant:d.tenant||scopeTenant()||''};
+      ['total','pageTotal','rows','success','running','pending','failed','explicitFailed',
+       'incomplete','statusBreak','tenant','operator','via','msg','apiErr','diag'].forEach(function(k){ o[k]=d[k]; });
+      storeSet(KEY_LAST_SCRAPE,o);
+    }catch(e){}
+  }
+  function lastScrapeLoad(ten, stale){
+    try{
+      var o=storeGet(KEY_LAST_SCRAPE,null);
+      if(!o || !o.ok || Date.now()-(o.at||0)>12*3600*1000) return null;
+      if(ten && o.tenant && !tnSame(o.tenant,ten)) return null;
+      if(stale){ var c={}; for(var k in o){ if(Object.prototype.hasOwnProperty.call(o,k)) c[k]=o[k]; } c.__stale=true; return c; }
+      return o;
+    }catch(e){ return null; }
+  }
   /* ★记录存储合并写入：巡检一轮可能改十几条记录，以前每条都 JSON.stringify 全部 900+ 条同步写 GM 存储
      （每次几十 ms 阻塞主线程）。自动路径改用 saveRecordsSoon 合并成一轮一次；用户操作/离开页面立即落盘。 */
   var __recSaveT=0;
@@ -7166,6 +7198,9 @@ OWB_CHANGELOG_END */
   state.tkFill  = storeGet('tickets_fill_v1', true) !== false;
   state.tkBase  = storeGet(KEY_TKB, '') || '';
   state.portal  = storeGet(KEY_P, null) || { tenant:'', operator:'', at:0 };
+  /* 上次成功统计从存储恢复，页面刷新后「页面运行统计」立刻有数，不等门户接口 */
+  state.lastScrape = lastScrapeLoad(state.portal && state.portal.tenant, true);
+  state.lastScrapeAt = 0;
   try{ migrateTenants(); }catch(e){}
   /* 注意：不再自动从日报恢复（名字被截断、无 jobUuid），靠巡检按日期页签登记真实失败行；菜单可手动恢复 */
   /* 老记录补上任务分类（按计划名识别，不覆盖用户手动改过的） */
@@ -8886,17 +8921,16 @@ OWB_CHANGELOG_END */
         renderScrapeInfo(stale); renderBanner(stale);
       }catch(e){ showStale=false; }
     }
-    var progress=null;
+    var progress=null, t0=Date.now(), curPhase='读第 1 页';
+    function paintWait(){
+      var sec=Math.round((Date.now()-t0)/1000);
+      var tip='正在直读运行记录接口（不翻页、不动你的页面）… '+sec+'s · '+curPhase;
+      if(box) box.innerHTML='<div style="color:#64748b;font-size:12px">'+tip+'</div>';
+      if(bn) bn.innerHTML=tip;
+    }
     if(!showStale){
-      if(box) box.innerHTML='<div style="color:#64748b;font-size:12px">正在直读运行记录接口（不翻页、不动你的页面）…</div>';
-      if(bn){ bn.className='owb-banner'; bn.innerHTML='正在直读运行记录接口（不翻页、不动你的页面）…'; }
-      var t0=Date.now();
-      progress=setInterval(function(){
-        var sec=Math.round((Date.now()-t0)/1000);
-        var tip='正在直读运行记录接口（不翻页、不动你的页面）… '+sec+'s';
-        if(box) box.innerHTML='<div style="color:#64748b;font-size:12px">'+tip+'</div>';
-        if(bn) bn.innerHTML=tip;
-      },1000);
+      paintWait();
+      progress=setInterval(paintWait,1000);
     }
     scrapeAll(function(d){
       if(scrapeAbort){ if(progress) clearInterval(progress); return; }
@@ -8907,6 +8941,7 @@ OWB_CHANGELOG_END */
       if(progress) clearInterval(progress);
       if(d.ok){
         state.lastScrape=d; state.lastScrapeAt=Date.now();
+        lastScrapeSave(d);
         renderScrapeInfo(d); renderBanner(d);
         if(!opts.noReport){ try{ applyScrapeToReport(d); }catch(e){} }
         if(!silent) toast('已汇总 '+d.rows+'/'+(d.pageTotal||d.total)+' 条运行记录');
@@ -8936,7 +8971,7 @@ OWB_CHANGELOG_END */
     }, function(histRows){
       /* 后台补拉到的历史日：只用来判断旧失败是否恢复，不阻塞界面与日报 */
       try{ monProcessRows(histRows, {ok:true, tenant:scopeTenant()||''}); }catch(e){}
-    });
+    }, function(s){ curPhase=s; paintWait(); });
     return null;
   }
 
