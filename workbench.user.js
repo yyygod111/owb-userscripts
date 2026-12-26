@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.120
+// @version      1.14.121
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号；同时统计客户群反馈问题
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -31,6 +31,13 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.121": {
+    "date": "2026-12-26",
+    "summary": "优化「正在直读运行记录接口」抓取耗时：分页与历史日回看改为 4 路并发，按 total 精确取页，抓取进度实时显示秒数。",
+    "items": [
+      {"tag":"优化","title":"分页/历史日并发抓取","desc":"以前运行记录分页（最多 60 页，每页 200 条）与 7~10 个历史日期页签全是一条条串行请求，每页 1~2 秒就会卡在「正在直读运行记录接口」几十秒。现在改 4 路有限并发，按接口 total 精确计算页数（不多取空页），历史日回看收敛到 7 天并并发请求（8 分钟缓存不变）；页面同时显示已用时秒数，不再像卡死。"}
+    ]
+  },
   "1.14.120": {
     "date": "2026-12-25",
     "summary": "修复同一任务同一报错跨多个日期页签重复登记的问题：自动合并为最早一条未闭环问题，避免日报、工时、客户待办重复统计。",
@@ -818,8 +825,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.120';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.120'; }
+      return v?String(v):'1.14.121';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.121'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -2948,6 +2955,22 @@ OWB_CHANGELOG_END */
     return {ftxt:ftxt, stxt:stxt, label:label};
   }
   var PAST_HIST_CACHE={}, PAST_HIST_TTL=8*60*1000;
+  /* 有限并发地跑一批 Promise：分页与历史日回看不再一条条串行等，显著缩短抓取时间 */
+  function mapLimit(items, limit, worker){
+    var arr=(items||[]).slice(), out=new Array(arr.length), i=0, active=0, done=false;
+    return new Promise(function(resolve){
+      function next(){
+        if(done) return;
+        if(i>=arr.length){ if(active<=0){ done=true; resolve(out); } return; }
+        var idx=i++;
+        active++;
+        Promise.resolve().then(function(){ return worker(arr[idx], idx); })
+          .then(function(v){ out[idx]=v; }, function(){ out[idx]=null; })
+          .then(function(){ active--; next(); });
+      }
+      for(var k=0;k<Math.min(limit,arr.length);k++) next();
+    });
+  }
   function jobApiScan(cb){
     var c=jobCtx();
     if(!c.tok || !c.code){ if(cb) cb(null); return; }
@@ -2996,45 +3019,47 @@ OWB_CHANGELOG_END */
         if(!isFinite(diff) || diff<0 || diff>7) return;
         seenDay[rd]=1; pastDays.push(rd);
       });
-      pastDays=pastDays.sort().slice(-10);
+      pastDays=pastDays.sort().slice(-7);
     }catch(e){ pastDays=[]; }
     var work=mapP.then(function(pm){
       return req(1).then(function(b){
-        var pages=Math.min(parseInt(b.pages||1,10)||1,60), total=parseInt(b.total||0,10)||0;
-        var all=(b.records||[]).slice(), chain=Promise.resolve(all);
-        for(var p=2;p<=pages;p++){
-          (function(pg){ chain=chain.then(function(arr){
-            if(total>0 && arr.length>=total) return arr;            /* 已取全量，剩下的页不再请求 */
-            return req(pg,true).then(function(bb){ return arr.concat((bb.records)||[]); })
-              .catch(function(){ return arr; });                    /* 单页失败保留已取到的，不拖垮整体 */
-          }); })(p);
-        }
-        return chain.then(function(rows){
+        var total=parseInt(b.total||0,10)||0;
+        var needPages=Math.min(Math.ceil(total/200)||Math.min(parseInt(b.pages||1,10)||1,60),60);
+        var all=(b.records||[]).slice();
+        /* 分页并发 4 路：以前 15 页一条条串行，每页 1~2 秒就是 20~30 秒 */
+        var pageNums=[];
+        for(var p=2;p<=needPages;p++) pageNums.push(p);
+        return mapLimit(pageNums,4,function(pg){
+          return req(pg,true).then(function(bb){ return (bb&&bb.records)||[]; })
+            .catch(function(){ return []; });
+        }).then(function(chunks){
+          chunks.forEach(function(ch){ if(ch) all=all.concat(ch); });
           /* 补拉历史日：只用来判断那天的失败是否已恢复，不计入今日统计。
-             历史日结果 3 分钟内复用：以前每分钟巡检都对最多 10 个历史日重新 POST，网络和页面都重。 */
-          var hp=Promise.resolve([]);
-          pastDays.forEach(function(hd){
-            hp=hp.then(function(acc){
-              var hck=String(c.code||'')+'|'+hd, hc=PAST_HIST_CACHE[hck];
-              var hreq=(hc && Date.now()-hc.at<PAST_HIST_TTL)
-                ? Promise.resolve(hc.biz)
-                : req(1,true,hd).then(function(hb){ PAST_HIST_CACHE[hck]={at:Date.now(),biz:hb}; return hb; });
-              return hreq.then(function(hb){
-                (hb.records||[]).forEach(function(r){
-                  var c2=jobStatusText(r), j2=judgeCols(c2.ftxt,c2.stxt);
-                  var nm2=String(r.jobName||''), sp2=String(r.storeName||'');
-                  acc.push({ key:nm2+'|'+sp2+'|'+String(r.lastStartTime||'')+'|'+String(r.jobUuid||''),
-                    tk:nm2+'|'+sp2, st:j2.st, name:nm2, shop:sp2,
-                    ftxt:c2.ftxt, stxt:c2.stxt, label:c2.label, fk:j2.f, sk:j2.s, fcols:j2.failCols, err:'',
-                    ec:Number(r.fileCollectionErrorCount)||0,
-                    api:true, jobUuid:r.jobUuid||'', planType:planTypeLookup(pm,r),
-                    start:r.lastStartTime||'', end:r.lastEndTime||'', histDay:hd, tabDay:hd });
-                });
-                return acc;
-              }).catch(function(){ return acc; });
-            });
+             历史日结果 8 分钟内复用，且并发 4 路，不再一天天串行等。 */
+          return mapLimit(pastDays,4,function(hd){
+            var hck=String(c.code||'')+'|'+hd, hc=PAST_HIST_CACHE[hck];
+            var hreq=(hc && Date.now()-hc.at<PAST_HIST_TTL)
+              ? Promise.resolve(hc.biz)
+              : req(1,true,hd).then(function(hb){ PAST_HIST_CACHE[hck]={at:Date.now(),biz:hb}; return hb; });
+            return hreq.then(function(hb){
+              var out=[];
+              (hb.records||[]).forEach(function(r){
+                var c2=jobStatusText(r), j2=judgeCols(c2.ftxt,c2.stxt);
+                var nm2=String(r.jobName||''), sp2=String(r.storeName||'');
+                out.push({ key:nm2+'|'+sp2+'|'+String(r.lastStartTime||'')+'|'+String(r.jobUuid||''),
+                  tk:nm2+'|'+sp2, st:j2.st, name:nm2, shop:sp2,
+                  ftxt:c2.ftxt, stxt:c2.stxt, label:c2.label, fk:j2.f, sk:j2.s, fcols:j2.failCols, err:'',
+                  ec:Number(r.fileCollectionErrorCount)||0,
+                  api:true, jobUuid:r.jobUuid||'', planType:planTypeLookup(pm,r),
+                  start:r.lastStartTime||'', end:r.lastEndTime||'', histDay:hd, tabDay:hd });
+              });
+              return out;
+            }).catch(function(){ return []; });
+          }).then(function(histChunks){
+            var histRows=[];
+            histChunks.forEach(function(ch){ if(ch) histRows=histRows.concat(ch); });
+            return {rows:all,histRows:histRows,total:total,pages:needPages,pm:pm};
           });
-          return hp.then(function(histRows){ return {rows:rows,histRows:histRows,total:total,pages:pages,pm:pm}; });
         });
       });
     });
@@ -8790,9 +8815,16 @@ OWB_CHANGELOG_END */
     if(box) box.innerHTML='<div style="color:#64748b;font-size:12px">正在直读运行记录接口（不翻页、不动你的页面）…</div>';
     var bn=S('owb-banner');
     if(bn){ bn.className='owb-banner'; bn.innerHTML='正在直读运行记录接口（不翻页、不动你的页面）…'; }
+    var t0=Date.now(), progress=setInterval(function(){
+      var sec=Math.round((Date.now()-t0)/1000);
+      var tip='正在直读运行记录接口（不翻页、不动你的页面）… '+sec+'s';
+      if(box) box.innerHTML='<div style="color:#64748b;font-size:12px">'+tip+'</div>';
+      if(bn) bn.innerHTML=tip;
+    },1000);
     scrapeAll(function(d){
-      if(scrapeAbort) return;
+      if(scrapeAbort){ clearInterval(progress); return; }
       function finish(){
+        clearInterval(progress);
         scraping=false;
         renderScrapeInfo(d);
         renderBanner(d);
