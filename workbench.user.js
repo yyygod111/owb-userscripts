@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.122
+// @version      1.14.123
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号；同时统计客户群反馈问题
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -31,6 +31,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.123": {
+    "date": "2026-12-26",
+    "summary": "找到并消除 25 秒等待的真正瓶颈：计划分类映射接口串行 60 个请求且阻塞主抓取；改为并发并与运行记录抓取解耦，历史日缓存延长到 15 分钟。",
+    "items": [
+      {"tag":"优化","title":"计划分类映射并发 + 不阻塞主抓取","desc":"loadPlanMap 以前 3 类计划 × 每类最多 20 页全部串行（最多 60 次 POST，25 秒超时），且 jobApiScan 一直等它完成才读运行记录，正好卡到 25s。现在先并发取 3 类第 1 页，再 6 路并发取剩余页；主抓取直接开始，先用已有缓存映射，映射刷新完再异步重分类一次，功能不变。"},
+      {"tag":"优化","title":"历史日回看缓存延长","desc":"历史日结果缓存 8→15 分钟，减少每分钟巡检时的冷请求。"}
+    ]
+  },
   "1.14.122": {
     "date": "2026-12-26",
     "summary": "接口直读超时提示改为明确说明「已自动改用页面读取、统计不受影响」，并把接口超时上限放宽到 60 秒、并发收敛为 3 路。",
@@ -832,8 +840,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.122';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.122'; }
+      return v?String(v):'1.14.123';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.123'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -2922,27 +2930,33 @@ OWB_CHANGELOG_END */
         .then(function(r){ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); })
         .then(function(j){ if(!j||String(j.code)!=='10000'||!j.bizData) throw new Error('计划分类接口异常'); return j.bizData; });
     }
-    var acc={map:{}}, chain=Promise.resolve(acc);
-    [1,2,3].forEach(function(jt){
-      chain=chain.then(function(a){
-        return req(jt,1).then(function(b){
-          var pages=Math.min(parseInt(b.pages||1,10)||1,20);
-          var p=Promise.resolve((b.records||[]).slice());
-          for(var i=2;i<=pages;i++){
-            (function(pg){ p=p.then(function(arr){ return req(jt,pg).then(function(bb){ return arr.concat((bb.records||[])); }); }); })(i);
-          }
-          return p.then(function(recs){
-            recs.forEach(function(x){
-              if(x.jobUuid) a.map[String(x.jobUuid)]=jt;
-              if(x.id) a.map['p'+String(x.id)]=jt;
-              if(x.jobName) a.map['n'+String(x.jobName)]=jt;
-            });
-            return a;
-          });
+    var acc={map:{}};
+    /* ★3 类计划先并发取第 1 页，再并发取剩余页（上限 6 路）：
+       以前 3 类 × 每类最多 20 页全部串行，是抓取卡 25 秒的主因。 */
+    var timer=new Promise(function(_,rej){ setTimeout(function(){ rej(new Error('计划分类接口超时')); },25000); });
+    var chain=mapLimit([1,2,3],3,function(jt){
+      return req(jt,1).then(function(b){ return {jt:jt,b:b}; }).catch(function(){ return null; });
+    }).then(function(first){
+      var tasks=[];
+      first.forEach(function(x){
+        if(!x) return;
+        var pages=Math.min(parseInt(x.b.pages||1,10)||1,20);
+        for(var i=2;i<=pages;i++) tasks.push({jt:x.jt,pg:i});
+      });
+      return mapLimit(tasks,6,function(t){
+        return req(t.jt,t.pg).then(function(b){ return {jt:t.jt,b:b}; }).catch(function(){ return null; });
+      }).then(function(rest){ return first.concat(rest); });
+    }).then(function(all){
+      all.forEach(function(x){
+        if(!x || !x.b) return;
+        (x.b.records||[]).forEach(function(r){
+          if(r.jobUuid) acc.map[String(r.jobUuid)]=x.jt;
+          if(r.id) acc.map['p'+String(r.id)]=x.jt;
+          if(r.jobName) acc.map['n'+String(r.jobName)]=x.jt;
         });
       });
+      return acc;
     });
-    var timer=new Promise(function(_,rej){ setTimeout(function(){ rej(new Error('计划分类接口超时')); },25000); });
     Promise.race([chain,timer]).then(function(a){
       var m={at:Date.now(),map:a.map}; planMapSave(m); if(cb) cb(m);
     }).catch(function(){ if(cb) cb(old||{at:Date.now(),map:{}}); });
@@ -2961,7 +2975,7 @@ OWB_CHANGELOG_END */
     if(!label) label=matchRunStatus(ftxt)||'运行中';
     return {ftxt:ftxt, stxt:stxt, label:label};
   }
-  var PAST_HIST_CACHE={}, PAST_HIST_TTL=8*60*1000;
+  var PAST_HIST_CACHE={}, PAST_HIST_TTL=15*60*1000;
   /* 有限并发地跑一批 Promise：分页与历史日回看不再一条条串行等，显著缩短抓取时间 */
   function mapLimit(items, limit, worker){
     var arr=(items||[]).slice(), out=new Array(arr.length), i=0, active=0, done=false;
@@ -3003,7 +3017,17 @@ OWB_CHANGELOG_END */
         });
     }
     var timer=new Promise(function(_,rej){ setTimeout(function(){ rej(new Error('运行记录接口超时')); },60000); });
+    /* ★计划分类映射只在缓存过期时后台刷新，绝不让运行记录主抓取等它：
+       主抓取先用手上已有的缓存映射（没有就按默认分类），映射刷新完再异步重分类一次。 */
     var mapP=new Promise(function(res){ loadPlanMap(function(m){ res(m||{at:0,map:{}}); }); });
+    mapP.then(function(pm){
+      try{
+        if(pm && pm.at && pm.at!==LAST_RECLASS_AT){
+          LAST_RECLASS_AT=pm.at; LAST_RECLASS_N=(state.records||[]).length;
+          if(reclassifyFromPlanMap(pm)){ renderRecords(); renderWorklog(); }
+        }
+      }catch(e){}
+    });
     /* 回看最近的运行日：
        1) 固定回看最近 3 天——电脑关机那几天工作台一条记录都没有，光靠「有未结案记录的日期」
           找不到那些天，失败就永久漏掉（这正是「昨天失败了但今天拉不到」的原因）；
@@ -3028,7 +3052,8 @@ OWB_CHANGELOG_END */
       });
       pastDays=pastDays.sort().slice(-7);
     }catch(e){ pastDays=[]; }
-    var work=mapP.then(function(pm){
+    var work=Promise.resolve().then(function(){
+      var pm=planMapGet()||{at:0,map:{}};
       return req(1).then(function(b){
         var total=parseInt(b.total||0,10)||0;
         var needPages=Math.min(Math.ceil(total/200)||Math.min(parseInt(b.pages||1,10)||1,60),60);
