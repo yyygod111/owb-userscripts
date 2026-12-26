@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.123
+// @version      1.14.124
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号；同时统计客户群反馈问题
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -31,6 +31,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.124": {
+    "date": "2026-12-26",
+    "summary": "历史日回看彻底移出主抓取等待链路，并把「页面读取」提示从橙色告警降级为普通说明：抓到数据就是正常统计，不再误报失败。",
+    "items": [
+      {"tag":"优化","title":"历史日后台补拉","desc":"jobApiScan 以前先取完当天分页，还要等 7 个历史日期页签全部请求完才返回，冷缓存时仍会超时。现在先用已缓存的历史日立即返回统计，未缓存的日期在后台 2 路补拉，补完再由巡检处理恢复判定，不影响主抓取与日报。"},
+      {"tag":"优化","title":"兜底提示降级","desc":"接口直读暂不可用而页面读取成功时，提示改为灰色说明「接口直读暂不可用，已自动改用页面读取当前页数据；下方统计正常」，不再用橙色⚠显示成报错。"}
+    ]
+  },
   "1.14.123": {
     "date": "2026-12-26",
     "summary": "找到并消除 25 秒等待的真正瓶颈：计划分类映射接口串行 60 个请求且阻塞主抓取；改为并发并与运行记录抓取解耦，历史日缓存延长到 15 分钟。",
@@ -840,8 +848,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.123';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.123'; }
+      return v?String(v):'1.14.124';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.124'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -2992,7 +3000,7 @@ OWB_CHANGELOG_END */
       for(var k=0;k<Math.min(limit,arr.length);k++) next();
     });
   }
-  function jobApiScan(cb){
+  function jobApiScan(cb, onHist){
     var c=jobCtx();
     if(!c.tok || !c.code){ if(cb) cb(null); return; }
     try{ storeSet(KEY_JOB_CODE,c.code); }catch(e){}
@@ -3066,32 +3074,42 @@ OWB_CHANGELOG_END */
             .catch(function(){ return []; });
         }).then(function(chunks){
           chunks.forEach(function(ch){ if(ch) all=all.concat(ch); });
-          /* 补拉历史日：只用来判断那天的失败是否已恢复，不计入今日统计。
-             历史日结果 8 分钟内复用，且并发 4 路，不再一天天串行等。 */
-          return mapLimit(pastDays,3,function(hd){
+          /* ★历史日回看只用于判断旧失败是否恢复，完全移出主抓取等待链路：
+             先用已缓存的历史日结果立即返回统计，未缓存的日期在后台 2 路慢慢补，
+             补完后再交给巡检处理，避免「接口直读超时」误报。 */
+          function histRowsOf(hb, hd){
+            var out=[];
+            (hb.records||[]).forEach(function(r){
+              var c2=jobStatusText(r), j2=judgeCols(c2.ftxt,c2.stxt);
+              var nm2=String(r.jobName||''), sp2=String(r.storeName||'');
+              out.push({ key:nm2+'|'+sp2+'|'+String(r.lastStartTime||'')+'|'+String(r.jobUuid||''),
+                tk:nm2+'|'+sp2, st:j2.st, name:nm2, shop:sp2,
+                ftxt:c2.ftxt, stxt:c2.stxt, label:c2.label, fk:j2.f, sk:j2.s, fcols:j2.failCols, err:'',
+                ec:Number(r.fileCollectionErrorCount)||0,
+                api:true, jobUuid:r.jobUuid||'', planType:planTypeLookup(pm,r),
+                start:r.lastStartTime||'', end:r.lastEndTime||'', histDay:hd, tabDay:hd });
+            });
+            return out;
+          }
+          var histRows=[], missing=[];
+          pastDays.forEach(function(hd){
             var hck=String(c.code||'')+'|'+hd, hc=PAST_HIST_CACHE[hck];
-            var hreq=(hc && Date.now()-hc.at<PAST_HIST_TTL)
-              ? Promise.resolve(hc.biz)
-              : req(1,true,hd).then(function(hb){ PAST_HIST_CACHE[hck]={at:Date.now(),biz:hb}; return hb; });
-            return hreq.then(function(hb){
-              var out=[];
-              (hb.records||[]).forEach(function(r){
-                var c2=jobStatusText(r), j2=judgeCols(c2.ftxt,c2.stxt);
-                var nm2=String(r.jobName||''), sp2=String(r.storeName||'');
-                out.push({ key:nm2+'|'+sp2+'|'+String(r.lastStartTime||'')+'|'+String(r.jobUuid||''),
-                  tk:nm2+'|'+sp2, st:j2.st, name:nm2, shop:sp2,
-                  ftxt:c2.ftxt, stxt:c2.stxt, label:c2.label, fk:j2.f, sk:j2.s, fcols:j2.failCols, err:'',
-                  ec:Number(r.fileCollectionErrorCount)||0,
-                  api:true, jobUuid:r.jobUuid||'', planType:planTypeLookup(pm,r),
-                  start:r.lastStartTime||'', end:r.lastEndTime||'', histDay:hd, tabDay:hd });
-              });
-              return out;
-            }).catch(function(){ return []; });
-          }).then(function(histChunks){
-            var histRows=[];
-            histChunks.forEach(function(ch){ if(ch) histRows=histRows.concat(ch); });
-            return {rows:all,histRows:histRows,total:total,pages:needPages,pm:pm};
+            if(hc && Date.now()-hc.at<PAST_HIST_TTL) histRows=histRows.concat(histRowsOf(hc.biz,hd));
+            else missing.push(hd);
           });
+          if(missing.length){
+            mapLimit(missing,2,function(hd){
+              return req(1,true,hd).then(function(hb){
+                PAST_HIST_CACHE[String(c.code||'')+'|'+hd]={at:Date.now(),biz:hb};
+                return histRowsOf(hb,hd);
+              }).catch(function(){ return []; });
+            }).then(function(hc2){
+              var bg=[];
+              hc2.forEach(function(ch){ if(ch) bg=bg.concat(ch); });
+              if(bg.length && typeof onHist==='function'){ try{ onHist(bg); }catch(e){} }
+            });
+          }
+          return {rows:all,histRows:histRows,total:total,pages:needPages,pm:pm};
         });
       });
     });
@@ -3347,7 +3365,7 @@ OWB_CHANGELOG_END */
   }
 
   /* 跨页抓取：页面分页时自动翻页，按行指纹去重汇总全量 */
-  function scrapeAll(cb){
+  function scrapeAll(cb, onHist){
     /* 首选：接口直读全天数据，分页也在后端完成，完全不碰你的页面 */
     if(jobApiReady()){
       jobApiScan(function(d){
@@ -3362,7 +3380,7 @@ OWB_CHANGELOG_END */
           return;
         }
         domScrapeAll(cb, d);
-      });
+      }, onHist);
       return;
     }
     /* 接口未就绪（没登录/不在门户页）：同样只在后台才允许 DOM 翻页 */
@@ -7873,7 +7891,7 @@ OWB_CHANGELOG_END */
         +(d.incomplete?(' <span style="color:#f59e0b">（'+(d.pageTotal-d.rows)+' 条未取到）</span>'):' <span style="color:#10b981">✓</span>')
         +'</div>'
       : '';
-    if(d.apiErr) pageLine='<div style="font-size:11px;color:#f59e0b;margin-bottom:8px">⚠ '+esc(d.apiErr)+' · 已自动改用「页面读取」当前页数据（不翻动你的页面），下面的统计不受影响；点「重新抓取」可再试接口直读</div>'+pageLine;
+    if(d.apiErr) pageLine='<div style="font-size:11px;color:#64748b;margin-bottom:8px">ℹ 接口直读暂不可用，已自动改用「页面读取」当前页数据（不翻动你的页面）；下方统计正常，点「重新抓取」可再试接口直读</div>'+pageLine;
     /* 门户状态下拉有 9 种，全部列出来（0 条也显示灰色），不再只报四个桶 */
     var br=d.statusBreak||{}, stKeys=RUN_STATUSES.slice();
     Object.keys(br).forEach(function(k){ if(stKeys.indexOf(k)<0) stKeys.push(k); });
@@ -8881,6 +8899,9 @@ OWB_CHANGELOG_END */
         catch(e){ try{ backfillErrDetails(finish); }catch(e2){ finish(); } }
       }
       if(hasFail) enrichErrors(d.rowList, done, 8); else done();
+    }, function(histRows){
+      /* 后台补拉到的历史日：只用来判断旧失败是否恢复，不阻塞界面与日报 */
+      try{ monProcessRows(histRows, {ok:true, tenant:scopeTenant()||''}); }catch(e){}
     });
     return null;
   }
