@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.127
+// @version      1.14.128
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号；同时统计客户群反馈问题
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -31,6 +31,16 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.128": {
+    "date": "2026-12-28",
+    "summary": "根治「越用越慢、读第 1 页卡 45 秒」：给所有接口加可中断超时，后台补抓独立限流，砍掉串行 30 天查询放大，日报改为秒显缓存后台刷新。",
+    "items": [
+      {"tag":"修复","title":"超时请求不再堆积僵尸连接","desc":"以前 fetch 没设超时，外层 60 秒判超时后底层请求仍在跑，每分钟巡检 leak 一个连接，浏览器同域 6 连接池被占满，最后连第 1 页都排不上队。现在统一 8~15 秒 AbortController 可中断超时，超时即刻释放连接。"},
+      {"tag":"优化","title":"主抓取与后台补抓分通道","desc":"计划分类、历史日、报错明细、首次运行日等补抓全部走后台限流通道（全局最多 2 路），主链路「读第 1 页/分页」独立通道，不再被后台几十个请求挤掉。"},
+      {"tag":"优化","title":"砍掉串行 30 天请求放大","desc":"首次运行日/页签/报错明细从「每任务串行查 30 天、6 条记录串行」改为 3 路并发、找到即停、兜底 7 天；计划分类 6 路降 3 路，报错明细最多查 4 天。"},
+      {"tag":"优化","title":"防重入 + 日报秒出","desc":"抓取防重入，不再叠多轮；一键生成日报先用上次统计立刻出预览，后台刷新完自动覆盖；首屏 15 秒拿不到就兜底读当前页，绝不再干等 45~60 秒。"}
+    ]
+  },
   "1.14.127": {
     "date": "2026-12-26",
     "summary": "上次成功统计改为持久化缓存，刷新页面/重开工作台也能秒显；等待提示改为显示当前阶段（读第 1 页 / 分页进度）便于定位门户慢在哪。",
@@ -870,8 +880,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.127';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.127'; }
+      return v?String(v):'1.14.128';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.128'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -1105,15 +1115,21 @@ OWB_CHANGELOG_END */
      工单、失败明细整条链路一起挂掉。
      这里加一层兜底：fetch 抛这类「运行环境层面」的错误时，自动改用
      XMLHttpRequest 重发；调用方拿到的仍是 {ok,status,json(),text()}，
-     业务判断逻辑完全不用改。HTTP 错误码仍照常抛给调用方，不被吞掉。 */
+     业务判断逻辑完全不用改。HTTP 错误码仍照常抛给调用方，不被吞掉。
+     ★v1.14.128：所有请求强制带可中断超时。以前 fetch 没有超时，外层
+     Promise.race 60 秒判超时后底层 fetch 仍在跑，每分钟巡检 leak 一个
+     僵尸连接，浏览器同域 6 连接池被占满 → 越用越慢，最后连「读第 1 页」
+     都卡 45 秒以上。现在超时直接 abort，连接立刻释放。 */
   function pageFetch(url, opt){
     opt=opt||{};
     var envErr=/open is not defined|fetch is not defined|Illegal invocation|is not a function|Failed to fetch|NetworkError/i;
+    var ms=Math.max(1000, num(opt.timeout)||12000);
     function viaXhr(){
       return new Promise(function(resolve,reject){
         try{
           var xhr=new XMLHttpRequest();
           xhr.open(String(opt.method||'GET').toUpperCase(), url, true);
+          xhr.timeout=ms;
           try{ if(opt.credentials!=='omit') xhr.withCredentials=true; }catch(e){}
           var H=opt.headers||{};
           for(var k in H){ if(Object.prototype.hasOwnProperty.call(H,k)){ try{ xhr.setRequestHeader(k,H[k]); }catch(e){} } }
@@ -1126,19 +1142,53 @@ OWB_CHANGELOG_END */
               } });
           };
           xhr.onerror=function(){ reject(new Error('网络请求失败')); };
-          xhr.ontimeout=function(){ reject(new Error('请求超时')); };
+          xhr.ontimeout=function(){ try{ xhr.abort(); }catch(e){} reject(new Error('请求超时('+(ms/1000)+'s)')); };
           xhr.send((opt.body===undefined||opt.body===null)?null:opt.body);
         }catch(e){ reject(e); }
       });
     }
+    var ctrl=null, timer=null;
+    function withTimeout(p){
+      return new Promise(function(resolve,reject){
+        timer=setTimeout(function(){
+          try{ if(ctrl) ctrl.abort(); }catch(e){}
+          reject(new Error('请求超时('+(ms/1000)+'s)'));
+        }, ms);
+        p.then(function(v){ if(timer) clearTimeout(timer); resolve(v); },
+               function(e){ if(timer) clearTimeout(timer); reject(e); });
+      });
+    }
+    var fo={}, k2;
+    for(k2 in opt){ if(Object.prototype.hasOwnProperty.call(opt,k2)) fo[k2]=opt[k2]; }
     var p;
-    try{ p=fetch(url,opt); }
+    try{
+      if(typeof AbortController!=='undefined' && !fo.signal){
+        ctrl=new AbortController(); fo.signal=ctrl.signal;
+      }
+      p=fetch(url,fo);
+    }
     catch(e){ return viaXhr(); }                       /* fetch 被改坏：同步抛错 */
-    return p.catch(function(e){
+    return withTimeout(p).catch(function(e){
       var m=String((e&&(e.message||e.name))||'');
       if(envErr.test(m) && !/^HTTP \d+/.test(m)) return viaXhr();
       throw e;
     });
+  }
+  /* ★后台请求专用通道：计划分类、历史日、报错明细、首次运行日等补抓类请求
+     全部走这里，全局最多 2 路；主抓取（读第 1 页/分页）走 pageFetch 独立通道。
+     以前后台补抓动辄几十上百个并发/串行请求把门户接口打满，主链路只能干等。 */
+  var BG_MAX=2, BG_ACTIVE=0, BG_Q=[];
+  function bgFetch(url,opt){
+    return new Promise(function(resolve,reject){
+      BG_Q.push({url:url,opt:opt,resolve:resolve,reject:reject});
+      bgPump();
+    });
+  }
+  function bgPump(){
+    while(BG_ACTIVE<BG_MAX && BG_Q.length){
+      var t=BG_Q.shift(); BG_ACTIVE++;
+      pageFetch(t.url,t.opt).then(t.resolve,t.reject).then(function(){ BG_ACTIVE--; bgPump(); });
+    }
   }
 
   /* ============ 新版本提示：从「装脚本的那个链接」自动比对 @version ============
@@ -2212,15 +2262,14 @@ OWB_CHANGELOG_END */
         if(!r.jobUuid && !r.taskName) return false;
         /* 没报错文本的 → 补报错；有报错但没结构化明细的 → 补明细（折叠卡片要用） */
         return !r.err || !(r.errItems && r.errItems.length);
-      }).slice(0,4);   /* 每轮最多补 4 条历史记录，避免一次串行几十个请求 */
+      }).slice(0,3);   /* 每轮最多补 3 条历史记录，避免一次串行几十个请求 */
       if(!todo.length){ if(cb) cb(); return; }
       var chain=Promise.resolve(), changed=false;
       todo.forEach(function(r){
         chain=chain.then(function(){
           var days=[];
-          function add(d){ d=String(d||'').slice(0,10); if(d && days.indexOf(d)<0 && days.length<10) days.push(d); }
-          add(r.tabDay); add(r.runDay); add(dayOf(r.createdAt)); add(dayOf(r.firstFailAt)); add(dayOf(r.lastFailAt)); add(todayStr());
-          backDays(7).forEach(add);   /* 最近 7 天兜底即可，以前 30 天串行请求太多 */
+          function add(d){ d=String(d||'').slice(0,10); if(d && days.indexOf(d)<0 && days.length<4) days.push(d); }
+          add(r.tabDay); add(r.runDay); add(dayOf(r.createdAt)); add(todayStr());
           var start=String(r.lastFailAt||r.createdAt||'');
           function fetchErr(jid){
             if(!jid) return Promise.resolve('');
@@ -2298,39 +2347,35 @@ OWB_CHANGELOG_END */
     if(c && Date.now()-c.at<FIRST_DAY_TTL){ if(cb) cb(c.day||''); return; }
     var tok=jobCtx().tok;
     if(!tok){ if(cb) cb(''); return; }
-    var org=(location.origin && location.origin!=='null')?location.origin:'https://dep.ai-indeed.com';
+    var found='', org=(location.origin && location.origin!=='null')?location.origin:'https://dep.ai-indeed.com';
+    var url=org+'/frameWorkPortal/opt/qymall/1.0.0/job/record/detail/new';
     var H={'Content-Type':'application/json','auth_token':'Bearer '+tok};
-    var found='', chain=Promise.resolve();
-    /* ★归档日必须查【运行详情明细接口】：它把每一次运行单独列一条，startTime 是那次真实运行时间
-       （截图里 12-14 09:0x 那条就在明细里；主表 lastStartTime 只有最近一次=12-15，拿不到首次）。
-       ★严格用 startTime，不用 bizStartTime（业务日期 12-08，会让归档全落在业务日）。 */
-    days.forEach(function(day){
-      chain=chain.then(function(){
-        return pageFetch(org+'/frameWorkPortal/opt/qymall/1.0.0/job/record/detail/new',
-          {method:'POST',credentials:'include',headers:H,
-           body:JSON.stringify({pageNo:1,pageSize:100,jobUuid:jid,dateTime:day})})
-          .then(function(r){ return r.json(); })
-          .then(function(j){
-            var rs=((j&&j.bizData)||{}).records||[];
-            for(var i=0;i<rs.length;i++){
-              var row=rs[i];
-              /* ★只看运行开始时间（startTime），不看结束时间：最早一次开始时间所在日期就是归档日。
-                 运行中/未结束的那次也算（只要有开始时间）。 */
-              var cands=[row.startTime,row.lastStartTime,row.runStartTime,row.exeOrderStartTime];
-              for(var ci=0;ci<cands.length;ci++){
-                var raw=String(cands[ci]||'');
-                if(!/^\d{4}-\d{2}-\d{2}\s+\d{1,2}:\d{2}/.test(raw)) continue;
-                var s=raw.slice(0,10);
-                if(s && (!found || s<found)) found=s;
-              }
+    /* ★并发 3 路 + 后台限流 + 8s 超时 + 找到即停：以前每个任务串行查 30 天、
+       每条记录再串行 6 条，一轮能打出上百个请求把门户堵死。 */
+    mapLimit(days,3,function(day){
+      if(found) return Promise.resolve();
+      return bgFetch(url,{method:'POST',credentials:'include',headers:H,timeout:8000,
+        body:JSON.stringify({pageNo:1,pageSize:100,jobUuid:jid,dateTime:day})})
+        .then(function(r){ return r.json(); })
+        .then(function(j){
+          var rs=((j&&j.bizData)||{}).records||[];
+          for(var i=0;i<rs.length;i++){
+            var row=rs[i];
+            /* ★只看运行开始时间（startTime），不看结束时间：最早一次开始时间所在日期就是归档日。
+               运行中/未结束的那次也算（只要有开始时间）。 */
+            var cands=[row.startTime,row.lastStartTime,row.runStartTime,row.exeOrderStartTime];
+            for(var ci=0;ci<cands.length;ci++){
+              var raw=String(cands[ci]||'');
+              if(!/^\d{4}-\d{2}-\d{2}\s+\d{1,2}:\d{2}/.test(raw)) continue;
+              var s=raw.slice(0,10);
+              if(s && (!found || s<found)) found=s;
             }
-          }).catch(function(){});
-      });
-    });
-    chain.then(function(){
+          }
+        }).catch(function(){});
+    }).then(function(){
       if(found) FIRST_DAY_CACHE[ck]={at:Date.now(),day:found};
       if(cb) cb(found);
-    },function(){ if(cb) cb(''); });
+    });
   }
   /* ★找这个任务出现在取数宝门户哪个日期页签（哪个页签下有它，它就属于哪天）。
      老记录没存 tabDay 时用它定日期；扫多个页签时取最早出现的那个。 */
@@ -2344,27 +2389,25 @@ OWB_CHANGELOG_END */
     var org=(location.origin && location.origin!=='null')?location.origin:'https://dep.ai-indeed.com';
     var url=org+'/frameWorkPortal/opt/qymall/1.0.0/job/record/new';
     var H={'Content-Type':'application/json','auth_token':'Bearer '+c.tok,'menuCode':c.code};
-    var tn=String(taskName||'').trim(), jid=String(jobUuid||''), found='', chain=Promise.resolve();
-    days.forEach(function(day){
-      chain=chain.then(function(){
-        if(found) return;
-        return pageFetch(url,{method:'POST',credentials:'include',headers:H,
-          body:JSON.stringify({pageNo:1,pageSize:200,industryProducts:c.ip,dateTime:day})})
-          .then(function(r){ return r.json(); })
-          .then(function(j){
-            var rs=((j&&j.bizData)||{}).records||[];
-            for(var i=0;i<rs.length;i++){
-              var row=rs[i];
-              if(jid && String(row.jobUuid||'')===jid){ found=day; break; }
-              if(tn && String(row.jobName||'').trim()===tn){ found=day; break; }
-            }
-          }).catch(function(){});
-      });
-    });
-    chain.then(function(){
+    var tn=String(taskName||'').trim(), jid=String(jobUuid||''), found='';
+    /* 同样改并发 3 路 + 后台限流，找到即停 */
+    mapLimit(days,3,function(day){
+      if(found) return Promise.resolve();
+      return bgFetch(url,{method:'POST',credentials:'include',headers:H,timeout:8000,
+        body:JSON.stringify({pageNo:1,pageSize:200,industryProducts:c.ip,dateTime:day})})
+        .then(function(r){ return r.json(); })
+        .then(function(j){
+          var rs=((j&&j.bizData)||{}).records||[];
+          for(var i=0;i<rs.length;i++){
+            var row=rs[i];
+            if(jid && String(row.jobUuid||'')===jid){ found=day; break; }
+            if(tn && String(row.jobName||'').trim()===tn){ found=day; break; }
+          }
+        }).catch(function(){});
+    }).then(function(){
       if(found) TAB_DAY_CACHE[ck]={at:Date.now(),day:found};
       if(cb) cb(found);
-    },function(){ if(cb) cb(''); });
+    });
   }
   /* 对未结案、归档日可疑的自动记录，按 jobUuid 拉第一次运行日并纠正。
      归档日已经等于本批算出的首次日时跳过，避免每分钟重复请求。 */
@@ -2376,48 +2419,46 @@ OWB_CHANGELOG_END */
       var todo=(state.records||[]).filter(function(r){
         return r && r.auto && loginScope(r) &&
                (r.jobUuid || r.taskName) && !FIRST_DAY_SYNCED[r.id];
-      }).slice(0,6);
+      }).slice(0,4);
       if(!todo.length){ if(cb) cb(); return; }
       LAST_FIRST_BACKFILL=Date.now();
-      var chain=Promise.resolve(), changed=false;
-      todo.forEach(function(r){
-        chain=chain.then(function(){
-          return new Promise(function(res){
-            var wide=backDays(30).reverse();
-            function withJid(jid){
-              if(!jid){ res(); return; }         /* 找不到 jobUuid：不打标记，下次再试 */
-              var tb=String(r.tabDay||'').slice(0,10);
-              function tryQuery(dl){
-                queryFirstRunDay(jid, dl, function(day){
-                  if(day){ handle(day); return; }
-                  /* 按该页签查不到 → 用 30 天范围再试一次（兜底，避免永远改不回来） */
-                  queryFirstRunDay(jid, wide, handle);
-                });
-              }
-              var handle=function(day){
-                if(day){
-                  var od=String(r.runDay||'').slice(0,10);
-                  if(od!==day){ r.runDay=day; changed=true; }
-                  FIRST_DAY_SYNCED[r.id]=1;      /* 查到了：本次会话不再重复拉 */
-                }
-                /* 查不到（网络抖动/接口临时失败）时不打标记，下次巡检再试，
-                   否则这条记录会永远停在错误的归档日。 */
-                res();
-              };
-              if(tb){ tryQuery([tb]); return; }
-              /* 老记录没存页签：不改它的日期（跨 30 天取最早会把记录搬去 11-17）。
-                 它的归属由巡检按日期页签重新登记时归位：同天无记录会挪它或被新登记覆盖。 */
-              res();
+      var changed=false;
+      /* ★2 路并发（以前 6 条串行、每条还可能查 30 天，一轮上百请求直接拖垮门户） */
+      mapLimit(todo,2,function(r){
+        return new Promise(function(res){
+          var wide=backDays(7).reverse();
+          function withJid(jid){
+            if(!jid){ res(); return; }         /* 找不到 jobUuid：不打标记，下次再试 */
+            var tb=String(r.tabDay||'').slice(0,10);
+            function tryQuery(dl){
+              queryFirstRunDay(jid, dl, function(day){
+                if(day){ handle(day); return; }
+                /* 按该页签查不到 → 用 7 天范围再试一次（兜底，避免永远改不回来） */
+                queryFirstRunDay(jid, wide, handle);
+              });
             }
-            if(r.jobUuid) withJid(r.jobUuid);
-            else findJobUuidByName(r.taskName, wide).then(withJid, function(){ res(); });
-          });
+            var handle=function(day){
+              if(day){
+                var od=String(r.runDay||'').slice(0,10);
+                if(od!==day){ r.runDay=day; changed=true; }
+                FIRST_DAY_SYNCED[r.id]=1;      /* 查到了：本次会话不再重复拉 */
+              }
+              /* 查不到（网络抖动/接口临时失败）时不打标记，下次巡检再试，
+                 否则这条记录会永远停在错误的归档日。 */
+              res();
+            };
+            if(tb){ tryQuery([tb]); return; }
+            /* 老记录没存页签：不改它的日期（跨多天取最早会把记录搬去 11-17）。
+               它的归属由巡检按日期页签重新登记时归位：同天无记录会挪它或被新登记覆盖。 */
+            res();
+          }
+          if(r.jobUuid) withJid(r.jobUuid);
+          else findJobUuidByName(r.taskName, wide).then(withJid, function(){ res(); });
         });
-      });
-      chain.then(function(){
+      }).then(function(){
         if(changed){ saveRecordsSoon(); try{ renderRecords(); renderWorklog(); }catch(e){} }
         if(cb) cb();
-      },function(){ if(cb) cb(); });
+      });
     }catch(e){ if(cb) cb(); }
   }
 
@@ -2955,25 +2996,25 @@ OWB_CHANGELOG_END */
     var url=org+'/frameWorkPortal/opt/qymall/1.0.0/schedule/page';
     var H={'Content-Type':'application/json','auth_token':'Bearer '+tok};
     function req(jt,pg){
-      return pageFetch(url,{method:'POST',credentials:'include',headers:H,
+      return bgFetch(url,{method:'POST',credentials:'include',headers:H,timeout:10000,
         body:JSON.stringify({pageSize:100,pageNo:pg,jobName:'',connectorName:'',jobType:String(jt),industryProducts:['1']})})
         .then(function(r){ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); })
         .then(function(j){ if(!j||String(j.code)!=='10000'||!j.bizData) throw new Error('计划分类接口异常'); return j.bizData; });
     }
     var acc={map:{}};
-    /* ★3 类计划先并发取第 1 页，再并发取剩余页（上限 6 路）：
-       以前 3 类 × 每类最多 20 页全部串行，是抓取卡 25 秒的主因。 */
-    var timer=new Promise(function(_,rej){ setTimeout(function(){ rej(new Error('计划分类接口超时')); },25000); });
+    /* ★3 类计划先并发取第 1 页，再 3 路取剩余页（上限 10 页/类），并全部走后台限流通道：
+       以前 6 路并发会挤满同域连接池，把主链路「读第 1 页」堵死几十秒。 */
+    var timer=new Promise(function(_,rej){ setTimeout(function(){ rej(new Error('计划分类接口超时')); },20000); });
     var chain=mapLimit([1,2,3],3,function(jt){
       return req(jt,1).then(function(b){ return {jt:jt,b:b}; }).catch(function(){ return null; });
     }).then(function(first){
       var tasks=[];
       first.forEach(function(x){
         if(!x) return;
-        var pages=Math.min(parseInt(x.b.pages||1,10)||1,20);
+        var pages=Math.min(parseInt(x.b.pages||1,10)||1,10);
         for(var i=2;i<=pages;i++) tasks.push({jt:x.jt,pg:i});
       });
-      return mapLimit(tasks,6,function(t){
+      return mapLimit(tasks,3,function(t){
         return req(t.jt,t.pg).then(function(b){ return {jt:t.jt,b:b}; }).catch(function(){ return null; });
       }).then(function(rest){ return first.concat(rest); });
     }).then(function(all){
@@ -3034,7 +3075,9 @@ OWB_CHANGELOG_END */
     var H={'Content-Type':'application/json','auth_token':'Bearer '+c.tok,'menuCode':c.code};
     function req(page, lenient, useDay){
       var dq=useDay||day;
-      return pageFetch(url,{method:'POST',credentials:'include',headers:H,
+      var f=useDay?bgFetch:pageFetch;
+      return f(url,{method:'POST',credentials:'include',headers:H,
+        timeout:useDay?8000:(page===1?15000:12000),
         body:JSON.stringify({pageNo:page,pageSize:200,industryProducts:c.ip,dateTime:dq})})
         .then(function(r){ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); })
         .then(function(j){
@@ -3048,7 +3091,8 @@ OWB_CHANGELOG_END */
           return j.bizData;
         });
     }
-    var timer=new Promise(function(_,rej){ setTimeout(function(){ rej(new Error('运行记录接口超时')); },60000); });
+    /* 首屏 15 秒拿不到就立即兜底读当前页，绝不让人干等 45~60 秒 */
+    var timer=new Promise(function(_,rej){ setTimeout(function(){ rej(new Error('运行记录接口超时')); },20000); });
     /* ★计划分类映射只在缓存过期时后台刷新，绝不让运行记录主抓取等它：
        主抓取先用手上已有的缓存映射（没有就按默认分类），映射刷新完再异步重分类一次。 */
     var mapP=new Promise(function(res){ loadPlanMap(function(m){ res(m||{at:0,map:{}}); }); });
@@ -3311,14 +3355,14 @@ OWB_CHANGELOG_END */
     var H={'Content-Type':'application/json','auth_token':'Bearer '+tok};
     if(code) H['menuCode']=code;
     function post(path,body){
-      return pageFetch(org+path,{method:'POST',credentials:'include',headers:H,body:JSON.stringify(body)})
+      return bgFetch(org+path,{method:'POST',credentials:'include',headers:H,timeout:8000,body:JSON.stringify(body)})
         .then(function(r){ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); })
         .then(function(j){ if(!j || String(j.code)!=='10000') throw new Error((j&&j.msg)||'接口异常'); return j.bizData; });
     }
-    /* 日期优先用行所属日期（tabDay/histDay/runDay），不只查今天；最多查 10 天，避免串行请求爆炸 */
+    /* 日期优先用行所属日期（tabDay/histDay/runDay），最多查 4 天，全部走后台限流通道 */
     var days=[];
     var d0=row.days||[row.tabDay,row.histDay,row.runDay];
-    d0.forEach(function(d){ d=String(d||'').slice(0,10); if(d && days.indexOf(d)<0 && days.length<10) days.push(d); });
+    d0.forEach(function(d){ d=String(d||'').slice(0,10); if(d && days.indexOf(d)<0 && days.length<4) days.push(d); });
     if(!days.length) days=[todayStr()];
     var result='', doneWorks={};
     var chain=Promise.resolve();
@@ -3377,7 +3421,7 @@ OWB_CHANGELOG_END */
           }).catch(function(){});
       });
     });
-    var timer=new Promise(function(_,rej){ setTimeout(function(){ rej(new Error('报错明细超时')); },25000); });
+    var timer=new Promise(function(_,rej){ setTimeout(function(){ rej(new Error('报错明细超时')); },15000); });
     function saveErrCache(){
       /* 有报错文本才缓存 5 分钟；空/超时结果只缓存 45 秒，避免「一直说没拉到」卡 5 分钟 */
       ERR_API_CACHE[key]={at:result?Date.now():(Date.now()-(ERR_API_TTL-ERR_EMPTY_TTL)),txt:result||''};
@@ -5360,7 +5404,7 @@ OWB_CHANGELOG_END */
   function lastScrapeLoad(ten, stale){
     try{
       var o=storeGet(KEY_LAST_SCRAPE,null);
-      if(!o || !o.ok || Date.now()-(o.at||0)>12*3600*1000) return null;
+      if(!o || !o.ok || Date.now()-(o.at||0)>(stale?72:12)*3600*1000) return null;
       if(ten && o.tenant && !tnSame(o.tenant,ten)) return null;
       if(stale){ var c={}; for(var k in o){ if(Object.prototype.hasOwnProperty.call(o,k)) c[k]=o[k]; } c.__stale=true; return c; }
       return o;
@@ -8840,7 +8884,11 @@ OWB_CHANGELOG_END */
         monBusy=false;
       }, 6);
     }
-    if(jobApiReady()){ jobApiScan(use); return; }
+    if(jobApiReady()){
+      scraping=true;
+      jobApiScan(function(d){ scraping=false; use(d); });
+      return;
+    }
     var d;
     try{ d=scrapePage(); }catch(e){ return; }
     use(d);
@@ -8908,6 +8956,9 @@ OWB_CHANGELOG_END */
   }
 
   function doScrape(silent, cb, opts){
+    /* ★防重入：上一轮（含后台补抓）还没结束就别再起一轮，
+       否则 60 秒定时巡检会把同一个门户接口叠出好几轮请求，越积越慢。 */
+    if(scraping) return null;
     opts=opts||{};
     scraping=true; scrapeAbort=false;
     var box=S('owb-scrape-info'), bn=S('owb-banner');
@@ -9056,12 +9107,16 @@ OWB_CHANGELOG_END */
   }
 
   function generate(){
-    /* 30 秒内已抓过就直接复用，避免重复翻页 */
-    if(state.lastScrape && state.lastScrape.ok && (Date.now()-(state.lastScrapeAt||0))<30000){
-      generateWith(state.lastScrape); return;
+    /* ★秒出日报：手上只要有上次成功统计就立刻生成预览，不等门户接口；
+       超过 30 秒才顺手在后台刷新一次，刷完自动覆盖，绝不让人干等。 */
+    if(state.lastScrape && state.lastScrape.ok){
+      try{ generateWith(state.lastScrape); }catch(e){}
+      if((Date.now()-(state.lastScrapeAt||0))<30000) return;
+      doScrape(true, function(d){ if(d && d.ok) generateWith(d); }, {noReport:true});
+      return;
     }
     toast('正在汇总页面全部运行记录…');
-    scrapeAll(function(d){ generateWith(d); });
+    doScrape(false, function(d){ generateWith(d); }, {noReport:true});
   }
 
   function generateWith(d){
