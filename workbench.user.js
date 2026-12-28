@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.128
+// @version      1.14.129
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号；同时统计客户群反馈问题
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -31,6 +31,16 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.129": {
+    "date": "2026-12-28",
+    "summary": "修复「凭空多出 81 个失败任务」和「自动巡检消失、切租户必须手动点获取」：按接口实际每页条数分页取全，未取到不再计入失败，统计一到即释放防重入锁。",
+    "items": [
+      {"tag":"修复","title":"81 个失败任务不再凭空出现","desc":"后端忽略 pageSize=200、实际每页只给 20 条，脚本却按 200 算页数，101 条只取了 20 条；日报「失败」又用「总数-成功-运行-待运行」倒推，把未取到的 81 条全算成失败。现在按第 1 页实际返回条数推算页数并取全（101 条自动翻 6 页），合并后按行指纹去重，失败数只认明确失败。"},
+      {"tag":"修复","title":"未取到与失败彻底分离","desc":"日报配置「失败（自动）」与预览「失败」均改为读取明确失败数，未取到的条数单独灰字提示「未取到，不计入失败」；手改统计数字时才回到差额口径。"},
+      {"tag":"修复","title":"自动巡检恢复","desc":"统计一到就释放 scraping 防重入锁，后台补报错明细/首次运行日不再长期阻塞 60 秒巡检；接口直读模式不再因门户搜索框有焦点而跳过巡检。"},
+      {"tag":"优化","title":"切租户自动出数据","desc":"登录门户真切换后 2.5 秒自动跑一轮巡检，不用再手动点「重新抓取」才看得到统计。"}
+    ]
+  },
   "1.14.128": {
     "date": "2026-12-28",
     "summary": "根治「越用越慢、读第 1 页卡 45 秒」：给所有接口加可中断超时，后台补抓独立限流，砍掉串行 30 天查询放大，日报改为秒显缓存后台刷新。",
@@ -880,8 +890,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.128';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.128'; }
+      return v?String(v):'1.14.129';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.129'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -3132,9 +3142,17 @@ OWB_CHANGELOG_END */
       var pm=planMapGet()||{at:0,map:{}};
       return req(1).then(function(b){
         var total=parseInt(b.total||0,10)||0;
-        var needPages=Math.min(Math.ceil(total/200)||Math.min(parseInt(b.pages||1,10)||1,60),60);
+        /* ★关键修复：后端可能忽略 pageSize=200，实际一页只返回 20 条。
+           以前按写死的 200 算页数，total=101 时只算 1 页，只取到 20 条，
+           剩下 81 条既没请求，又被日报差额公式错当成「81 个失败任务」。
+           现在按「第 1 页实际返回条数」推算真实页数，保证全量取回。 */
+        var firstLen=(b.records||[]).length;
+        var perPage=firstLen>0?firstLen:200;
+        var needPages=total>0
+          ? Math.min(Math.max(1,Math.ceil(total/perPage)),60)
+          : Math.min(Math.max(1,parseInt(b.pages||1,10)||1),60);
         var all=(b.records||[]).slice();
-        /* 分页并发 4 路：以前 15 页一条条串行，每页 1~2 秒就是 20~30 秒 */
+        /* 分页并发 3 路：以前 15 页一条条串行，每页 1~2 秒就是 20~30 秒 */
         var pageNums=[];
         for(var p=2;p<=needPages;p++) pageNums.push(p);
         var gotPages=0;
@@ -3145,6 +3163,27 @@ OWB_CHANGELOG_END */
           }).catch(function(){ gotPages++; return []; });
         }).then(function(chunks){
           chunks.forEach(function(ch){ if(ch) all=all.concat(ch); });
+          /* 若后续页每页条数比首页小，再补一轮缺失页（最多补 6 页，避免请求放大） */
+          if(total>0 && all.length<total && needPages<60){
+            var have={};
+            all.forEach(function(r){
+              have[String(r.jobName||'')+'|'+String(r.storeName||'')+'|'+String(r.lastStartTime||'')+'|'+String(r.jobUuid||'')]=1;
+            });
+            var extra=[];
+            for(var ep=needPages+1;ep<=Math.min(needPages+30,60) && extra.length<6;ep++) extra.push(ep);
+            if(extra.length){
+              return mapLimit(extra,3,function(pg){
+                return req(pg,true).then(function(bb){ return (bb&&bb.records)||[]; }).catch(function(){ return []; });
+              }).then(function(ch2){
+                ch2.forEach(function(ch){
+                  (ch||[]).forEach(function(r){
+                    var k=String(r.jobName||'')+'|'+String(r.storeName||'')+'|'+String(r.lastStartTime||'')+'|'+String(r.jobUuid||'');
+                    if(!have[k]){ have[k]=1; all.push(r); }
+                  });
+                });
+              });
+            }
+          }
           /* ★历史日回看只用于判断旧失败是否恢复，完全移出主抓取等待链路：
              先用已缓存的历史日结果立即返回统计，未缓存的日期在后台 2 路慢慢补，
              补完后再交给巡检处理，避免「接口直读超时」误报。 */
@@ -3185,7 +3224,15 @@ OWB_CHANGELOG_END */
       });
     });
     Promise.race([work,timer]).then(function(res){
-      var recs=res.rows||[], cnt=0,sc=0,rc=0,pc=0,fc=0, rowList=[], br={};
+      var recs=res.rows||[], seenRec={}, uniqRecs=[];
+      /* 多页合并后按行指纹去重，避免同一任务在分页边界或补页时被统计两遍 */
+      recs.forEach(function(r){
+        var dk=String(r.jobName||'')+'|'+String(r.storeName||'')+'|'+String(r.lastStartTime||'')+'|'+String(r.jobUuid||'');
+        if(seenRec[dk]) return;
+        seenRec[dk]=1; uniqRecs.push(r);
+      });
+      recs=uniqRecs;
+      var cnt=0,sc=0,rc=0,pc=0,fc=0, rowList=[], br={};
       recs.forEach(function(r){
         var s=jobStatusText(r), jd=judgeCols(s.ftxt,s.stxt);
         if(s.label) br[s.label]=(br[s.label]||0)+1;
@@ -4029,9 +4076,12 @@ OWB_CHANGELOG_END */
       /* 上一条门派的抓取数字/日报预览不能继续显示，否则会误当成新门户的 */
       state.lastScrape=lastScrapeLoad(t, true); state.lastScrapeAt=0;
       try{ renderBanner(state.lastScrape); renderScrapeInfo(state.lastScrape); }catch(e){}
+      /* ★切到新租户后立刻自动巡检一次，不必等 60 秒或手动点「重新抓取」 */
+      setTimeout(function(){ try{ monScan(true); }catch(e){} }, 2500);
       if(state.report){
         state.report.clientName=t;
         state.report.total=0; state.report.success=0; state.report.running=0; state.report.pending=0; state.report.intercept=0;
+        state.report.failedCnt=0; state.report.missing=0;
         state.report.issues=[]; state.report.todos=[]; state.report.hasTodo=false;
         state.report.issueTotal=0; state.report.resolvedCnt=0; state.report.openCnt=0; state.report.openBreak='';
         try{ storeSet(KEY_RP,state.report); fillReportForm(); renderPreview(); }catch(e){}
@@ -5431,6 +5481,8 @@ OWB_CHANGELOG_END */
   function defReport(){
     return { clientName:'',reporter:'',startDate:todayStr(),endDate:todayStr(),reportTime:nowTime(),
       systemStatus:'normal',dimension:'任务',total:0,success:0,running:0,pending:0,intercept:0,
+      /* failedCnt = 明确失败条数（null 表示按旧差额口径）；missing = 抓取时未取到的条数，绝不计入失败 */
+      failedCnt:null,missing:0,
       response:'平均 < 15min',hasTodo:true,todos:[],issues:[],
       emotional:'数据有价，用心守护。感谢您对我们工作的支持。' };
   }
@@ -7207,7 +7259,7 @@ OWB_CHANGELOG_END */
     b.className='owb-banner '+(d.failed>0?'warn':(all?'ok':''));
     var tail = d.pageTotal>0
       ? (all ? '<b>'+d.rows+' / '+d.pageTotal+' 条已全部取到 ✓</b>'
-             : '已取 <b>'+d.rows+'</b> / 共 <b>'+d.pageTotal+'</b> 条（还差 '+(d.pageTotal-d.rows)+' 条）')
+             : '已取 <b>'+d.rows+'</b> / 共 <b>'+d.pageTotal+'</b> 条（还差 '+(d.pageTotal-d.rows)+' 条未取到，不计入失败）')
       : '<b>已取 '+d.rows+' 条</b>';
     var br=d.statusBreak||{}, parts=[];
     RUN_STATUSES.forEach(function(k){ if(br[k]>0) parts.push(k+' <b>'+br[k]+'</b>'); });
@@ -8841,8 +8893,9 @@ OWB_CHANGELOG_END */
     if(!auto){ ERR_TRY={}; try{ ERR_API_CACHE={}; }catch(e){} LAST_ERR_BACKFILL=0; }
     /* 浏览器标签切到后台时不翻页，回来再补 */
     if(auto && document.hidden) return;
-    /* 自动巡检时，你正在门户里填表单/搜索就先让路，别把页面翻走 */
-    if(auto){
+    /* 只有走 DOM 翻页兜底时才给门户表单让路；接口直读完全不碰页面，不该因此跳过巡检
+       （切租户后搜索框常保持焦点，以前会让自动巡检一直不跑） */
+    if(auto && !jobApiReady()){
       var ae=document.activeElement;
       if(ae && ae!==document.body && ae.id!=='owb-root' && /INPUT|TEXTAREA|SELECT/.test(ae.tagName)) return;
     }
@@ -8858,7 +8911,7 @@ OWB_CHANGELOG_END */
     }
     monBusy=true;
     if(!auto) toast('开始全量巡检（直读接口，不翻页）…');
-    doScrape(true, function(d){
+    var started=doScrape(true, function(d){
       monBusy=false;
       if(!d || !d.ok){
         monRender('standby');
@@ -8869,6 +8922,7 @@ OWB_CHANGELOG_END */
       var r=monProcessRows(d.rowList, d);
       if(!auto) toast('全量巡检完成：'+d.rows+' 条，新增失败 '+r.added+'，恢复 '+r.fixed);
     }, {noReport:!!auto});
+    if(!started) monBusy=false;
   }
 
   /* 单页快扫：不翻页，只读当前页（给「立即扫描」用） */
@@ -8984,8 +9038,11 @@ OWB_CHANGELOG_END */
       progress=setInterval(paintWait,1000);
     }
     scrapeAll(function(d){
-      if(scrapeAbort){ if(progress) clearInterval(progress); return; }
+      if(scrapeAbort){ scraping=false; if(progress) clearInterval(progress); return; }
       if(progress) clearInterval(progress);
+      /* ★统计一到就释放防重入锁：后面补报错明细/首次运行日可能要几秒~几十秒，
+         以前一直握着 scraping 锁，导致 60 秒定时巡检整轮被跳过，看起来像「自动巡检没了」。 */
+      scraping=false;
       var finished=false;
       /* ★统计一到就立刻显示并停掉等待倒计时，不再等报错明细/首次运行日补抓完才刷新：
          那部分继续在后台跑，跑完再更新卡片与日报，界面不再空屏等十几秒。 */
@@ -9023,7 +9080,7 @@ OWB_CHANGELOG_END */
       /* 后台补拉到的历史日：只用来判断旧失败是否恢复，不阻塞界面与日报 */
       try{ monProcessRows(histRows, {ok:true, tenant:scopeTenant()||''}); }catch(e){}
     }, function(s){ curPhase=s; paintWait(); });
-    return null;
+    return true;
   }
 
 
@@ -9035,6 +9092,8 @@ OWB_CHANGELOG_END */
     var rp = state.report || defReport();
     rp.total=d.total; rp.success=d.success; rp.running=d.running; rp.pending=d.pending;
     rp.intercept=d.failed;
+    rp.failedCnt=d.failed;
+    rp.missing=d.incomplete?Math.max(0,(d.pageTotal||d.total)-(d.rows||0)):0;
     rp.systemStatus = d.failed>0 ? 'warning' : 'normal';
     var rst=recStats(dayScoped());
     rp.issueTotal=rst.total; rp.resolvedCnt=rst.done; rp.openCnt=rst.open; rp.openBreak=openBreakTxt(rst);
@@ -9153,7 +9212,9 @@ OWB_CHANGELOG_END */
     rp.startDate=viewDay()||todayStr(); rp.endDate=viewDay()||todayStr(); rp.reportTime=nowTime();
     rp.systemStatus=failed>0?'warning':'normal';
     rp.total=total; rp.success=success; rp.running=running; rp.pending=pending;
-    rp.intercept=failed; rp.hasTodo=todos.length>0; rp.todos=todos; rp.issues=issues;
+    rp.intercept=failed; rp.failedCnt=failed;
+    rp.missing=(d.ok && d.incomplete)?Math.max(0,(d.pageTotal||d.total)-(d.rows||0)):0;
+    rp.hasTodo=todos.length>0; rp.todos=todos; rp.issues=issues;
     rp.issueTotal=rst.total; rp.resolvedCnt=rst.done; rp.openCnt=rst.open; rp.openBreak=openBreakTxt(rst);
     state.report=rp; storeSet(KEY_RP,rp);
     fillReportForm(); renderPreview(); renderWorklog();
@@ -9185,15 +9246,23 @@ OWB_CHANGELOG_END */
     renderTodos(); renderIssues(); updateFailed();
   }
   function readReportForm(){
-    var r=state.report;
+    var r=state.report, statKeys={total:1,success:1,running:1,pending:1,intercept:1}, edited=false;
     ['clientName','reporter','startDate','endDate','reportTime','systemStatus','dimension','total','success','running','pending','intercept','response','emotional'].forEach(function(k){
-      var el=S('r-'+k); if(el) r[k]=(k==='total'||k==='success'||k==='running'||k==='pending'||k==='intercept')?num(el.value):el.value;
+      var el=S('r-'+k); if(!el) return;
+      var v=statKeys[k]?num(el.value):el.value;
+      if(statKeys[k] && r[k]!==v) edited=true;
+      r[k]=v;
     });
+    /* 手动改过统计数字时，失败数回到差额口径（尊重人工填写） */
+    if(edited){ r.failedCnt=null; r.missing=0; }
     r.hasTodo=S('r-hasTodo').checked;
   }
   function updateFailed(){
     var r=state.report;
-    var f=num(r.total)-num(r.success)-num(r.running)-num(r.pending);
+    /* ★失败数只认明确失败（d.failed / 人工手填），不再用「总数-成功-运行-待运行」倒推：
+       未取到的行属于「未取到」，绝不能被算成失败任务。 */
+    var f=(r.failedCnt!=null)?num(r.failedCnt)
+      :Math.max(0,num(r.total)-num(r.success)-num(r.running)-num(r.pending));
     S('r-failed').textContent=f; storeSet(KEY_RP,r);
   }
   function renderTodos(){
@@ -9216,7 +9285,11 @@ OWB_CHANGELOG_END */
   }
 
   /* ============ 预览 ============ */
-  function fcnt(){ var r=state.report; return num(r.total)-num(r.success)-num(r.running)-num(r.pending); }
+  function fcnt(){
+    var r=state.report;
+    return (r.failedCnt!=null)?num(r.failedCnt)
+      :Math.max(0,num(r.total)-num(r.success)-num(r.running)-num(r.pending));
+  }
   function pct(v){ return state.report.total>0?Math.max(0,num(v)/num(state.report.total)*100):0; }
   function dateRange(){ var r=state.report; return r.startDate===r.endDate?r.startDate:(r.startDate+' 至 '+r.endDate); }
   function stLabel(s){ return {client_assistance:'客户协助处理中',ops_processing:'实在运维处理中',resolved:'已处理',observing:'观察中'}[s]||s; }
@@ -9269,7 +9342,9 @@ OWB_CHANGELOG_END */
           '<div class="rp-stats"><div class="rp-stat"><div class="lb ok">成功</div><div class="val">'+num(r.success)+'</div></div>'+
           '<div class="rp-stat split"><div class="lb run">运行</div><div class="val">'+num(r.running)+'</div></div>'+
           '<div class="rp-stat split"><div class="lb pending">待跑</div><div class="val">'+num(r.pending)+'</div></div>'+
-          '<div class="rp-stat split"><div class="lb fail">失败</div><div class="val '+(fail>0?'on':'off')+'">'+fail+'</div></div></div></div>'+
+          '<div class="rp-stat split"><div class="lb fail">失败</div><div class="val '+(fail>0?'on':'off')+'">'+fail+'</div></div>'
+          +(num(r.missing)>0?'<div style="font-size:11px;color:#64748b;margin-top:6px">另有 '+num(r.missing)+' 条未取到（不计入失败）</div>':'')
+          +'</div></div>'+
         '</div><div class="rp-card rp-ic'+(num(r.intercept)===0?' clean':'')+'"><span class="lb">取数宝运维风险拦截</span>'+
           (num(r.intercept)>0?'<div class="big">'+num(r.intercept)+'<small>次</small></div><span class="tag">⛨ 人工介入处理</span>':'<div class="ct">✓ 0 异常</div>')+
           '<p class="sub">已保障数据按时入库</p></div></div>'+
