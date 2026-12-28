@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.129
+// @version      1.14.130
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号；同时统计客户群反馈问题
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -31,6 +31,15 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.130": {
+    "date": "2026-12-28",
+    "summary": "恢复「失败过的任务」登记：重跑成待运行/运行中不抹掉问题、不结案，两列都成功才打「已处理」并保留失败原因；历史日回看补齐全分页。",
+    "items": [
+      {"tag":"修复","title":"曾经失败过就不会凭空消失","desc":"新增持久化的「曾经失败过」记忆（按门户+日期页签+任务记下失败列与原因）。你把失败任务重跑成待运行/运行中、接口里已经查不到那次失败时，巡检仍按记忆保留/补登问题，状态保持「处理中」，绝不结案、绝不删记录。"},
+      {"tag":"修复","title":"成功才打「已处理」，失败原因一直留着","desc":"只有取数执行与数据入库两列都成功才结案为「已处理」，并在卡片里保留原始失败原因与自动结案日期；已结案的问题不会被后续新一轮待运行/运行中重新拉起。"},
+      {"tag":"修复","title":"历史日回看翻全分页","desc":"后端每页只给 20 条，以前历史日只拉第 1 页，电脑关机期间漏掉的失败很可能落在后面几页。现在历史日也按实际每页条数翻全分页（最多 6 页，后台 2 路不阻塞主抓取，15 分钟缓存）。"}
+    ]
+  },
   "1.14.129": {
     "date": "2026-12-28",
     "summary": "修复「凭空多出 81 个失败任务」和「自动巡检消失、切租户必须手动点获取」：按接口实际每页条数分页取全，未取到不再计入失败，统计一到即释放防重入锁。",
@@ -890,8 +899,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.129';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.129'; }
+      return v?String(v):'1.14.130';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.130'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -3056,6 +3065,76 @@ OWB_CHANGELOG_END */
     if(!label) label=matchRunStatus(ftxt)||'运行中';
     return {ftxt:ftxt, stxt:stxt, label:label};
   }
+  /* ===== 「曾经失败过」持久化记忆 =====
+     你把失败任务重跑后，门户行会立刻变成「待运行 / 运行中」，接口里已经查不到那次失败；
+     电脑关机期间没抓到的失败更会连历史回看都被新状态覆盖。
+     所以只要某次巡检（含历史日回看）看到过失败行，就按「门户 + 日期页签 + 任务」记住失败列与原因；
+     后续行还没成功时仍保留/补登问题（状态「处理中」，绝不结案），
+     两列都成功后才结案为「已处理」，且已登记记录与失败原因永不删除。 */
+  var KEY_EVER_FAIL='ever_fail_v1', EVER_FAIL_TTL=14*24*3600*1000, EVER_FAIL_CACHE=null;
+  function everFailTen(){
+    return String(scopeTenant()||(state.portal&&state.portal.tenant)||'');
+  }
+  function everFailLoad(){
+    if(EVER_FAIL_CACHE) return EVER_FAIL_CACHE;
+    try{ var o=storeGet(KEY_EVER_FAIL,null); EVER_FAIL_CACHE=(o&&typeof o==='object')?o:{}; }
+    catch(e){ EVER_FAIL_CACHE={}; }
+    return EVER_FAIL_CACHE;
+  }
+  var __everFailSaveT=0;
+  function everFailSaveSoon(){
+    if(__everFailSaveT) return;
+    __everFailSaveT=setTimeout(function(){
+      __everFailSaveT=0;
+      try{
+        var m=everFailLoad(), cut=Date.now()-EVER_FAIL_TTL;
+        for(var k in m){
+          if(!Object.prototype.hasOwnProperty.call(m,k)) continue;
+          if(!m[k] || num(m[k].at)<cut) delete m[k];
+        }
+        storeSet(KEY_EVER_FAIL,m);
+      }catch(e){}
+    },200);
+  }
+  function everFailKey(tk, day){ return everFailTen()+'|'+String(day||'')+'|'+String(tk||''); }
+  function everFailMark(row){
+    if(!row) return;
+    var cols=rowFailCols(row);
+    if(!cols.length) return;
+    var tk=String(row.tk||row.key||''), day=String(row.tabDay||row.histDay||'').slice(0,10)||todayStr();
+    if(!tk) return;
+    var m=everFailLoad(), k=everFailKey(tk,day);
+    m[k]={ at:Date.now(), tk:tk, day:day, ten:everFailTen(),
+      name:row.name||'', shop:row.shop||'', jobUuid:row.jobUuid||'',
+      cols:cols.join(' + '), ftxt:row.ftxt||'', stxt:row.stxt||'',
+      ec:Number(row.ec)||0, err:row.err||'' };
+    everFailSaveSoon();
+  }
+  function everFailGet(tk, day){
+    var m=everFailLoad(), ten0=everFailTen(), k=everFailKey(tk,day);
+    if(m[k]) return m[k];
+    /* 首次识别门户前后租户名可能为空/补全，按同「日期+任务」兼容匹配，避免记忆失效 */
+    var suf='|'+String(day||'')+'|'+String(tk||'');
+    for(var key in m){
+      if(!Object.prototype.hasOwnProperty.call(m,key)) continue;
+      if(key.slice(-suf.length)!==suf) continue;
+      var e=m[key];
+      if(e && (!e.ten || !ten0 || tnSame(e.ten,ten0))) return e;
+    }
+    return null;
+  }
+  /* 两列都成功后：清掉该任务当天及更早的失败记忆，避免已结案的问题被后续待运行行重新拉起 */
+  function everFailClear(tk, day){
+    var m=everFailLoad(), ten0=everFailTen(), cut=String(day||todayStr()).slice(0,10), changed=false;
+    for(var k in m){
+      if(!Object.prototype.hasOwnProperty.call(m,k)) continue;
+      var e=m[k];
+      if(!e || String(e.tk||'')!==String(tk||'')) continue;
+      if(e.ten && ten0 && !tnSame(e.ten,ten0)) continue;
+      if(String(e.day||'')<=cut){ delete m[k]; changed=true; }
+    }
+    if(changed) everFailSaveSoon();
+  }
   var PAST_HIST_CACHE={}, PAST_HIST_TTL=15*60*1000;
   /* 有限并发地跑一批 Promise：分页与历史日回看不再一条条串行等，显著缩短抓取时间 */
   function mapLimit(items, limit, worker){
@@ -3201,17 +3280,39 @@ OWB_CHANGELOG_END */
             });
             return out;
           }
+          /* 历史日也必须翻全分页：后端每页只给 20 条，以前只拉第 1 页会漏掉关机期间那批失败 */
+          function histFetchAll(hd){
+            return req(1,true,hd).then(function(hb){
+              var t0=parseInt(hb.total||0,10)||0, first=(hb.records||[]).length;
+              var per=first>0?first:200;
+              var pages=t0>0?Math.min(Math.max(1,Math.ceil(t0/per)),6):1;
+              var recs=(hb.records||[]).slice(), nums=[];
+              for(var p=2;p<=pages;p++) nums.push(p);
+              return mapLimit(nums,3,function(pg){
+                return req(pg,true,hd).then(function(bb){ return (bb&&bb.records)||[]; }).catch(function(){ return []; });
+              }).then(function(chunks){
+                chunks.forEach(function(ch){ if(ch) recs=recs.concat(ch); });
+                var seen={}, uniq=[];
+                recs.forEach(function(r){
+                  var dk=String(r.jobName||'')+'|'+String(r.storeName||'')+'|'+String(r.lastStartTime||'')+'|'+String(r.jobUuid||'');
+                  if(seen[dk]) return;
+                  seen[dk]=1; uniq.push(r);
+                });
+                return {at:Date.now(), records:uniq};
+              });
+            });
+          }
           var histRows=[], missing=[];
           pastDays.forEach(function(hd){
             var hck=String(c.code||'')+'|'+hd, hc=PAST_HIST_CACHE[hck];
-            if(hc && Date.now()-hc.at<PAST_HIST_TTL) histRows=histRows.concat(histRowsOf(hc.biz,hd));
+            if(hc && Date.now()-hc.at<PAST_HIST_TTL) histRows=histRows.concat(histRowsOf({records:hc.records||[]},hd));
             else missing.push(hd);
           });
           if(missing.length){
             mapLimit(missing,2,function(hd){
-              return req(1,true,hd).then(function(hb){
-                PAST_HIST_CACHE[String(c.code||'')+'|'+hd]={at:Date.now(),biz:hb};
-                return histRowsOf(hb,hd);
+              return histFetchAll(hd).then(function(cache){
+                PAST_HIST_CACHE[String(c.code||'')+'|'+hd]=cache;
+                return histRowsOf({records:cache.records},hd);
               }).catch(function(){ return []; });
             }).then(function(hc2){
               var bg=[];
@@ -3248,6 +3349,10 @@ OWB_CHANGELOG_END */
       });
       /* 历史日补拉的行：塞进同一个列表交给巡检处理，但只用于结案，不登记新失败（带 histDay 标记） */
       (res.histRows||[]).forEach(function(row){ rowList.push(row); });
+      /* 记住所有看到过的失败行：之后即使被重跑成「待运行 / 运行中」，问题登记也不会凭空消失 */
+      try{
+        rowList.forEach(function(row){ if(rowFailCols(row).length) everFailMark(row); });
+      }catch(e){}
       /* 计划分类：计划映射没换、记录数也没变就不重复全表重分类（以前每 60 秒遍历全部记录） */
       try{
         var pmAt=(res.pm&&res.pm.at)||0, recN=(state.records||[]).length;
@@ -8516,7 +8621,7 @@ OWB_CHANGELOG_END */
        限定同一天，避免拿前几天结案的记录把今天的新失败吞掉。 */
     var prev=autoAny(tk, runDay, row.name, false, idx);
     if(prev && prev.resolvedAt && (Date.now()-prev.resolvedAt)<30*60*1000){
-      prev.status='处理中'; prev.note=''; prev.resolvedAt=0;
+      prev.status='处理中'; prev.note=''; prev.resolvedAt=0; prev.closedBySuccess=0;
       if(prev.risk0) prev.risk=prev.risk0;
       if(row.err) prev.err=row.err;
       prev.lastFailAt=Date.now(); prev.reopen=(prev.reopen||0)+1;
@@ -8648,6 +8753,7 @@ OWB_CHANGELOG_END */
     if(!done) return false;
     r.status='已处理';
     r.resolvedAt=Date.now();
+    r.closedBySuccess=1;   /* 由两列成功真正结案；后续新一轮待运行/运行中不重开已解决的问题 */
     r.note='已恢复：'+dayOf(Date.now())+' '+nowTime()+'（自动结案）';
     r.risk=(r.risk0||r.risk||'')+'；已于 '+dayOf(Date.now())+' '+nowTime()+' 恢复成功';
     saveRecordsSoon();
@@ -8678,7 +8784,7 @@ OWB_CHANGELOG_END */
            - 成功的行 → 只结案「同一天」的失败记录（不跨天误结案）；
            - 失败的行 → 同任务已有记录就把归档日往更早改（第一次运行日期），没有才补登。 */
         var rd=arc;
-        if(!cols.length){ if(monResolve(row, String(row.tabDay||row.histDay||'').slice(0,10)||rd, true, idx)) fixed++; }
+        if(!cols.length){ if(monResolve(row, String(row.tabDay||row.histDay||'').slice(0,10)||rd, true, idx)){ fixed++; everFailClear(tk, rd); } }
         else{
           /* ① 当天已有记录 → 归当天，不动其他天的记录 */
           var old=autoAny(tk, rd, row.name, true, idx);
@@ -8723,8 +8829,26 @@ OWB_CHANGELOG_END */
         }
         return;
       }
-      if(cols.length) { if(monRegister(row, d, arc, idx)) added++; }
-      else { if(monResolve(row, arc, undefined, idx)) fixed++; }
+      if(cols.length) {
+        everFailMark(row);
+        if(monRegister(row, d, arc, idx)) added++;
+      } else {
+        /* ★「曾经失败过、现在被重跑成待运行/运行中」的任务：
+           只要当前还没两列成功，就按失败记忆保留/补登问题，状态保持「处理中」，
+           失败原因一并带上；绝不因为当前行没报错就把问题抹掉或误判已恢复。 */
+        var ef=everFailGet(tk, arc);
+        if(ef && !(okTxt(row.ftxt) && okTxt(row.stxt))){
+          var fc=String(ef.cols||'取数执行').split(' + ');
+          var snap={ key:row.key, tk:tk, st:'failed', name:ef.name||row.name, shop:ef.shop||row.shop,
+            ftxt:ef.ftxt||'运行失败', stxt:ef.stxt||'', label:'运行失败',
+            fk:'fail', sk:'', fcols:fc, err:ef.err||'', ec:Number(ef.ec)||0,
+            api:true, jobUuid:ef.jobUuid||row.jobUuid||'', planType:row.planType||'',
+            start:row.start||'', end:row.end||'', tabDay:arc };
+          snap._fcols=fc;
+          if(monRegister(snap, d, arc, idx)) added++;
+        }
+        if(monResolve(row, arc, undefined, idx)){ fixed++; everFailClear(tk, arc); }
+      }
     });
     /* ★连续几天同一报错只算一个未闭环问题：合并已存在的跨天重复卡 */
     var merged=dedupeSameIssue(idx);
@@ -8762,6 +8886,7 @@ OWB_CHANGELOG_END */
       if(Object.keys(notOk).length){
         idx.all.forEach(function(rec){
           if(!rec || !rec.auto || !loginScope(rec) || !stResolved(rec.status)) return;
+          if(rec.closedBySuccess) return;   /* 真正的两列成功结案，不被新一轮待运行/运行中重开 */
           if(!/自动结案/.test(String(rec.note||''))) return;
           var nmx=String(rec.taskName||'').trim();
           if(!nmx || !notOk[nmx]) return;
@@ -8786,8 +8911,10 @@ OWB_CHANGELOG_END */
           if(!hit) return;
           rec.status='已处理';
           rec.resolvedAt=Date.now();
+          rec.closedBySuccess=1;
           rec.note='已恢复：'+dayOf(Date.now())+' '+nowTime()+'（自动结案）';
           rec.risk=(rec.risk0||rec.risk||'')+'；已于 '+dayOf(Date.now())+' '+nowTime()+' 恢复成功';
+          everFailClear(rec.taskKey||(ok.tk||''), dayOf(Date.now()));
           fixed++;
           saveRecordsSoon();
           state.monitor.resolved=(state.monitor.resolved||0)+1;
