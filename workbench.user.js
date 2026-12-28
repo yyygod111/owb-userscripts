@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.130
+// @version      1.14.131
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号；同时统计客户群反馈问题
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -31,6 +31,15 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.131": {
+    "date": "2026-12-28",
+    "summary": "用真实门户 102 条数据端到端复现并修掉「已取 20 / 共 102」与「今日登记为空」：mapLimit 空数组死等、请求通道与降级提示。",
+    "items": [
+      {"tag":"修复","title":"一次取全时不再卡 20 秒后退回只读 20 条","desc":"接口一次返回全部 102 条（只需 1 页、pageNums=[]）时，mapLimit([]) 永远不 resolve，整个抓取卡到 20 秒超时后静默退回 DOM 读当前页 20 条，导致「已取 20 / 共 102」、今日问题登记为空。空数组现在立即 resolve。"},
+      {"tag":"修复","title":"请求通道改原生 XHR 并双保险超时","desc":"同源门户请求优先原生 XHR（支持 withCredentials/timeout/abort，不依赖油猴沙箱下易出问题的 fetch signal），并加外层兜底定时确保超时必释放连接；首页未取全时先试 pageSize=500 再翻页。"},
+      {"tag":"优化","title":"降级不再黑盒","desc":"若接口直读真的失败，顶部状态条直接写明失败原因与「当前仅统计页面当前页」，不再只显示「已取 20 / 共 102」让人误以为接口只给了 20 条；页面读取口径也不再把未取到的条数算成失败。"}
+    ]
+  },
   "1.14.130": {
     "date": "2026-12-28",
     "summary": "恢复「失败过的任务」登记：重跑成待运行/运行中不抹掉问题、不结案，两列都成功才打「已处理」并保留失败原因；历史日回看补齐全分页。",
@@ -899,8 +908,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.130';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.130'; }
+      return v?String(v):'1.14.131';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.131'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -1141,56 +1150,57 @@ OWB_CHANGELOG_END */
      都卡 45 秒以上。现在超时直接 abort，连接立刻释放。 */
   function pageFetch(url, opt){
     opt=opt||{};
-    var envErr=/open is not defined|fetch is not defined|Illegal invocation|is not a function|Failed to fetch|NetworkError/i;
     var ms=Math.max(1000, num(opt.timeout)||12000);
     function viaXhr(){
       return new Promise(function(resolve,reject){
+        var xhr=null, done=false, tm=null;
+        function fail(e){ if(done) return; done=true; if(tm) clearTimeout(tm); try{ if(xhr) xhr.abort(); }catch(ex){} reject(e); }
+        function ok(v){ if(done) return; done=true; if(tm) clearTimeout(tm); resolve(v); }
         try{
-          var xhr=new XMLHttpRequest();
+          xhr=new XMLHttpRequest();
           xhr.open(String(opt.method||'GET').toUpperCase(), url, true);
           xhr.timeout=ms;
           try{ if(opt.credentials!=='omit') xhr.withCredentials=true; }catch(e){}
           var H=opt.headers||{};
           for(var k in H){ if(Object.prototype.hasOwnProperty.call(H,k)){ try{ xhr.setRequestHeader(k,H[k]); }catch(e){} } }
           xhr.onload=function(){
-            resolve({ ok:xhr.status>=200&&xhr.status<300, status:xhr.status,
+            ok({ ok:xhr.status>=200&&xhr.status<300, status:xhr.status,
               text:function(){ return Promise.resolve(String(xhr.responseText||'')); },
               json:function(){
                 try{ return Promise.resolve(JSON.parse(String(xhr.responseText||'null'))); }
                 catch(e){ return Promise.reject(new Error('返回不是 JSON')); }
               } });
           };
-          xhr.onerror=function(){ reject(new Error('网络请求失败')); };
-          xhr.ontimeout=function(){ try{ xhr.abort(); }catch(e){} reject(new Error('请求超时('+(ms/1000)+'s)')); };
+          xhr.onerror=function(){ fail(new Error('网络请求失败')); };
+          xhr.ontimeout=function(){ fail(new Error('请求超时('+(ms/1000)+'s)')); };
+          xhr.onabort=function(){ fail(new Error('请求已中断')); };
+          /* 外层兜底定时：即使沙箱包装过的 XHR 不触发 ontimeout，也必然释放连接 */
+          tm=setTimeout(function(){ fail(new Error('请求超时('+(ms/1000)+'s)')); }, ms+50);
           xhr.send((opt.body===undefined||opt.body===null)?null:opt.body);
-        }catch(e){ reject(e); }
+        }catch(e){ fail(e); }
       });
     }
-    var ctrl=null, timer=null;
-    function withTimeout(p){
-      return new Promise(function(resolve,reject){
-        timer=setTimeout(function(){
-          try{ if(ctrl) ctrl.abort(); }catch(e){}
-          reject(new Error('请求超时('+(ms/1000)+'s)'));
-        }, ms);
-        p.then(function(v){ if(timer) clearTimeout(timer); resolve(v); },
-               function(e){ if(timer) clearTimeout(timer); reject(e); });
-      });
-    }
-    var fo={}, k2;
-    for(k2 in opt){ if(Object.prototype.hasOwnProperty.call(opt,k2)) fo[k2]=opt[k2]; }
-    var p;
-    try{
-      if(typeof AbortController!=='undefined' && !fo.signal){
-        ctrl=new AbortController(); fo.signal=ctrl.signal;
-      }
-      p=fetch(url,fo);
-    }
-    catch(e){ return viaXhr(); }                       /* fetch 被改坏：同步抛错 */
-    return withTimeout(p).catch(function(e){
+    /* ★v1.14.131：同源门户请求一律优先原生 XHR。
+       v1.14.128 给 fetch 加了 AbortController/signal 后，油猴沙箱里被改写的 fetch
+       出现「请求直接失败或降级」→ 运行记录主接口读不到，静默退回页面读取当前页 20 条，
+       于是出现「已取 20 / 共 102」和「今日登记为空」。
+       XHR 原生支持 withCredentials/timeout/abort，超时真正释放连接，且不依赖 signal。 */
+    return viaXhr().catch(function(e){
       var m=String((e&&(e.message||e.name))||'');
-      if(envErr.test(m) && !/^HTTP \d+/.test(m)) return viaXhr();
-      throw e;
+      /* 业务性结果（HTTP 码、超时、JSON 解析失败）直接抛给调用方，不重复发请求 */
+      if(/^HTTP \d+|请求超时|请求已中断|返回不是 JSON/.test(m)) throw e;
+      /* 仅当 XHR 本身不可用时退回 fetch，且不传 signal/timeout 等扩展字段 */
+      var fo={ method:String(opt.method||'GET').toUpperCase(),
+        credentials:opt.credentials==='omit'?'omit':'include',
+        headers:opt.headers||{} };
+      if(opt.body!==undefined && opt.body!==null) fo.body=opt.body;
+      var p;
+      try{ p=fetch(url,fo); }catch(e2){ throw e; }
+      return new Promise(function(resolve,reject){
+        var tm=setTimeout(function(){ reject(new Error('请求超时('+(ms/1000)+'s)')); },ms);
+        p.then(function(r){ clearTimeout(tm); resolve(r); },
+               function(e2){ clearTimeout(tm); reject(e); });
+      });
     });
   }
   /* ★后台请求专用通道：计划分类、历史日、报错明细、首次运行日等补抓类请求
@@ -2771,8 +2781,10 @@ OWB_CHANGELOG_END */
     out.total=Math.max(pt||0, out.rows);
     /* 没有总数文字时，靠「有没有下一页」判断是否分页 */
     out.incomplete=(out.total>out.rows) || (!pt && out.rows>0 && !!findPageBtn('next'));
-    out.failed=out.incomplete?(out.explicitFailed||0):Math.max(0, out.total-out.success-out.running-out.pending);
+    /* 失败数只认明确失败列；未取到的行永远不计入失败（与接口口径一致） */
+    out.failed=out.explicitFailed||0;
     out.ok=out.rows>0;
+    out.via='dom';
     out.msg=out.rows>0
       ? ('抓到 '+out.rows+' 条运行记录（'+(mode==='table'?'表格':'列表')+'）'+(out.incomplete?('，页面共 '+out.total+' 条，需翻页汇总'):''))
       : '找到列但数据行为空';
@@ -3139,6 +3151,10 @@ OWB_CHANGELOG_END */
   /* 有限并发地跑一批 Promise：分页与历史日回看不再一条条串行等，显著缩短抓取时间 */
   function mapLimit(items, limit, worker){
     var arr=(items||[]).slice(), out=new Array(arr.length), i=0, active=0, done=false;
+    /* ★空数组必须立即 resolve：接口一次取全（如 total=102、pageSize=200 直接返回 102 条）
+       时没有第 2 页，pageNums=[]；以前不调 next()、Promise 永不 settle，
+       整个 jobApiScan 卡到 20 秒超时→退回 DOM 只读当前页 20 条→今日登记为空。 */
+    if(!arr.length) return Promise.resolve([]);
     return new Promise(function(resolve){
       function next(){
         if(done) return;
@@ -3162,12 +3178,12 @@ OWB_CHANGELOG_END */
     var org=(location.origin && location.origin!=='null')?location.origin:'https://dep.ai-indeed.com';
     var url=org+'/frameWorkPortal/opt/qymall/1.0.0/job/record/new';
     var H={'Content-Type':'application/json','auth_token':'Bearer '+c.tok,'menuCode':c.code};
-    function req(page, lenient, useDay){
+    function req(page, lenient, useDay, size){
       var dq=useDay||day;
       var f=useDay?bgFetch:pageFetch;
       return f(url,{method:'POST',credentials:'include',headers:H,
         timeout:useDay?8000:(page===1?15000:12000),
-        body:JSON.stringify({pageNo:page,pageSize:200,industryProducts:c.ip,dateTime:dq})})
+        body:JSON.stringify({pageNo:page,pageSize:size||200,industryProducts:c.ip,dateTime:dq})})
         .then(function(r){ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); })
         .then(function(j){
           if(!j || String(j.code)!=='10000' || !j.bizData){
@@ -3218,20 +3234,33 @@ OWB_CHANGELOG_END */
       pastDays=pastDays.sort().slice(-7);
     }catch(e){ pastDays=[]; }
     var work=Promise.resolve().then(function(){
-      var pm=planMapGet()||{at:0,map:{}};
+      var pm=planMapGet()||{at:0,map:{}}, total=0;
       return req(1).then(function(b){
-        var total=parseInt(b.total||0,10)||0;
-        /* ★关键修复：后端可能忽略 pageSize=200，实际一页只返回 20 条。
-           以前按写死的 200 算页数，total=101 时只算 1 页，只取到 20 条，
-           剩下 81 条既没请求，又被日报差额公式错当成「81 个失败任务」。
-           现在按「第 1 页实际返回条数」推算真实页数，保证全量取回。 */
+        total=parseInt(b.total||0,10)||0;
+        /* 按第 1 页实际返回条数推算真实页数；后端可能忽略 pageSize=200，只给 20 条 */
         var firstLen=(b.records||[]).length;
         var perPage=firstLen>0?firstLen:200;
         var needPages=total>0
           ? Math.min(Math.max(1,Math.ceil(total/perPage)),60)
           : Math.min(Math.max(1,parseInt(b.pages||1,10)||1),60);
-        var all=(b.records||[]).slice();
-        /* 分页并发 3 路：以前 15 页一条条串行，每页 1~2 秒就是 20~30 秒 */
+        var all=(b.records||[]).slice(), diag='';
+        /* ★若第 1 页没取全：先用 pageSize=500 再试一次（门户通常直接返回全部行），
+           仍不足才按真实每页条数翻页；每步失败原因都记进 diag，不再静默丢页。 */
+        if(total>0 && all.length<total){
+          return req(1,true,null,500).then(function(b5){
+            var r5=(b5&&b5.records)||[];
+            if(r5.length>all.length){
+              all=r5; perPage=r5.length;
+              needPages=Math.min(Math.max(1,Math.ceil(total/perPage)),60);
+            }
+            return {all:all,needPages:needPages,diag:diag};
+          }).catch(function(e){
+            return {all:all,needPages:needPages,diag:'大页重试失败:'+((e&&e.message)||'未知')};
+          });
+        }
+        return {all:all,needPages:needPages,diag:diag};
+      }).then(function(st){
+        var all=st.all, needPages=st.needPages, diag=st.diag;
         var pageNums=[];
         for(var p=2;p<=needPages;p++) pageNums.push(p);
         var gotPages=0;
@@ -3239,7 +3268,10 @@ OWB_CHANGELOG_END */
           return req(pg,true).then(function(bb){
             gotPages++; phase('分页 '+gotPages+'/'+pageNums.length);
             return (bb&&bb.records)||[];
-          }).catch(function(){ gotPages++; return []; });
+          }).catch(function(e){
+            gotPages++; diag+=' 第'+pg+'页失败:'+((e&&e.message)||'未知');
+            return [];
+          });
         }).then(function(chunks){
           chunks.forEach(function(ch){ if(ch) all=all.concat(ch); });
           /* 若后续页每页条数比首页小，再补一轮缺失页（最多补 6 页，避免请求放大） */
@@ -3320,7 +3352,7 @@ OWB_CHANGELOG_END */
               if(bg.length && typeof onHist==='function'){ try{ onHist(bg); }catch(e){} }
             });
           }
-          return {rows:all,histRows:histRows,total:total,pages:needPages,pm:pm};
+          return {rows:all,histRows:histRows,total:total,pages:needPages,pm:pm,diag:diag};
         });
       });
     });
@@ -3365,7 +3397,7 @@ OWB_CHANGELOG_END */
       var pt=res.total||cnt, incomplete=(cnt<pt);
       var out={ ok:cnt>0, total:pt, pageTotal:pt, rows:cnt, success:sc, running:rc, pending:pc,
         failed:incomplete?fc:Math.max(fc,pt-sc-rc-pc-fc), incomplete:incomplete,
-        rowList:rowList, statusBreak:br, explicitFailed:fc, via:'api', diag:'',
+        rowList:rowList, statusBreak:br, explicitFailed:fc, via:'api', diag:res.diag||'',
         msg:'接口直读 '+cnt+(pt?('/'+pt):'')+' 条运行记录（未翻动页面）' };
       try{
         /* ★每 60 秒巡检不再重扫 localStorage / 整页 DOM 来识别门户：portalProbe 已每 15 秒维护 state.portal；
@@ -5651,7 +5683,7 @@ OWB_CHANGELOG_END */
   .owb-gen{background:#0f9d6e;color:#fff;border:none;border-radius:4px;padding:7px 14px;font-size:12px;font-weight:600;cursor:pointer}
   .owb-gen:hover{background:#0c8a60}
   /* 顶部采集状态条 */
-  .owb-banner{margin:10px 14px 0;padding:8px 12px;border-radius:4px;font-size:12px;display:flex;align-items:center;gap:6px;
+  .owb-banner{margin:10px 14px 0;padding:8px 12px;border-radius:4px;font-size:12px;display:flex;align-items:center;flex-wrap:wrap;gap:6px;
     background:#f7f8fa;border:1px solid #e8ecf2;color:#5b6472;line-height:1.6;flex-wrap:wrap}
   .owb-banner.ok{background:#f2faf7;border-color:#cfeade;color:#0f7a59}
   .owb-banner.warn{background:#fffbeb;border-color:#fde68a;color:#b45309}
@@ -7370,9 +7402,16 @@ OWB_CHANGELOG_END */
     RUN_STATUSES.forEach(function(k){ if(br[k]>0) parts.push(k+' <b>'+br[k]+'</b>'); });
     var stLine=parts.length?(' · 状态：'+parts.join(' / '))
       :(' · 成功 <b>'+d.success+'</b> · 运行中 <b>'+d.running+'</b> · 待运行 <b>'+d.pending+'</b> · 失败 <b>'+d.failed+'</b>');
+    /* ★降级必须显式说明：以前接口直读失败会静默退回「页面读取当前页」，
+       顶部只显示「已取 20 / 共 102」，让人误以为接口只给了 20 条。 */
+    var srcWarn = d.apiErr
+      ? '⚠ 运行记录接口直读失败（'+esc(d.apiErr)+'），当前仅统计了页面当前页，点「重新抓取」重试'
+      : (d.via && d.via!=='api' ? '⚠ 运行记录接口未就绪（未拿到登录令牌或菜单码），当前仅统计了页面当前页'
+        : (d.diag ? 'ℹ 接口分页提示：'+esc(d.diag) : ''));
     b.innerHTML='<span>计划中心运行记录</span>'
       +'<span>'+stLine+'</span>'
-      +'<span class="bd">'+tail+(d.tenant?(' · 门户 '+esc(d.tenant)):'')+(d.operator?(' · 运维 '+esc(d.operator)):'')+'</span>';
+      +'<span class="bd">'+tail+(d.tenant?(' · 门户 '+esc(d.tenant)):'')+(d.operator?(' · 运维 '+esc(d.operator)):'')+'</span>'
+      +(srcWarn?'<span style="flex-basis:100%;font-size:11px;font-weight:400;color:#b45309">'+srcWarn+'</span>':'');
   }
 
 
