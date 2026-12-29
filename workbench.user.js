@@ -2999,7 +2999,7 @@ OWB_CHANGELOG_END */
   }
   /* ★通过工作台「切换门户」选中某个门户后，统一以本地 8765 服务当前活动门户为数据源：
      浏览器 sessionStorage 里的 token 仍属于原来登录的门户，继续用它直读会把别家的任务/报错拉进来。 */
-  var PP_SOURCE=false;
+  var PP_SOURCE=false, PP_MANUAL_LOCAL=false;
   function cacheTen(){ return String(scopeTenant()||viewTenant()||''); }
   /* 切门户时把所有带门户味的缓存一次性清干净，杜绝上一家门户的报错/统计残留 */
   function clearTenCaches(){
@@ -7572,7 +7572,7 @@ OWB_CHANGELOG_END */
   state.tkBase  = storeGet(KEY_TKB, '') || '';
   state.portal  = storeGet(KEY_P, null) || { tenant:'', operator:'', at:0 };
   /* 上次成功统计从存储恢复，页面刷新后「页面运行统计」立刻有数，不等门户接口 */
-  state.lastScrape = lastScrapeLoad(state.portal && state.portal.tenant, true);
+  state.lastScrape = lastScrapeLoad(state.portal && state.portal.tenant, true, todayStr());
   state.lastScrapeAt = 0;
   try{ migrateTenants(); }catch(e){}
   /* 注意：不再自动从日报恢复（名字被截断、无 jobUuid），靠巡检按日期页签登记真实失败行；菜单可手动恢复 */
@@ -7687,6 +7687,14 @@ OWB_CHANGELOG_END */
       var list=(j&&j.list||[]).map(function(x){ return {tenantId:String(x.tenantId||''), tenantName:String(x.tenantName||'')}; });
       PP_CACHE={at:Date.now(), list:list, active:String(j&&j.active||''), activeName:String(j&&j.activeName||''), err:'', from:'api'};
       try{ storeSet(KEY_VP_CACHE,{at:PP_CACHE.at,list:list,active:PP_CACHE.active,activeName:PP_CACHE.activeName}); }catch(e){}
+      /* ★本地服务已切到某门户、而浏览器登录门户还是另一家时自动对齐，
+         否则工作台显示的门户与抓取用的 token 不一致，报错就会串到别家 */
+      if(PP_CACHE.activeName && !PP_SOURCE && !PP_MANUAL_LOCAL && !state.scopeAll
+         && scopeTenant() && !tnSame(PP_CACHE.activeName, scopeTenant())){
+        PP_SOURCE=true;
+        try{ clearTenCaches(); }catch(e){}
+        try{ portalApply(PP_CACHE.activeName, ''); }catch(e){}
+      }
       if(cb) cb(PP_CACHE);
     }).catch(function(e){
       var had=PP_CACHE.list&&PP_CACHE.list.length;
@@ -7826,7 +7834,7 @@ OWB_CHANGELOG_END */
     renderPortalBar(); renderRecords(); renderWorklog(); renderTickets(); renderFeedback();
     if(!tid){
       if(!state.viewPortal){
-        PP_SOURCE=false;
+        PP_SOURCE=false; PP_MANUAL_LOCAL=true;
         try{ clearTenCaches(); }catch(e){}
         toast('已回到当前登录门户：'+(lg||'未识别'));
         /* 回到当前登录门户时用已有接口刷新该门户数据 */
@@ -7844,7 +7852,7 @@ OWB_CHANGELOG_END */
       nm=st.tenantName||st.activeName||nm;
       /* ★统一数据源：清掉上一家门户的报错/统计缓存，作用域直接同步为所选门户，
          后续抓取走本地服务该门户接口，不再用浏览器旧 token 读别家数据 */
-      PP_SOURCE=true;
+      PP_SOURCE=true; PP_MANUAL_LOCAL=false;
       state.viewPortal='';
       try{ storeSet(KEY_VP,''); }catch(e){}
       try{ clearTenCaches(); }catch(e){}
