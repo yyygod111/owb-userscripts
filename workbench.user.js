@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.131
+// @version      1.14.132
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号；同时统计客户群反馈问题
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -31,6 +31,14 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.132": {
+    "date": "2026-12-29",
+    "summary": "修掉「选了门户却拉到别的门户报错」和「选昨天仍采集今天」：切换门户后以本地服务当前门户为唯一数据源，所有抓取/报错缓存按门户+日期隔离，一键生成严格按所选日期采样。",
+    "items": [
+      {"tag":"修复","title":"众唯安门户不再串到别的门户报错","desc":"工作台切换门户只切了本地 8765 的登录门户，油猴却仍用浏览器当前登录 token 读运行记录与报错明细；报错缓存还只按 jobUuid|start 存、切门户不清。现在通过工作台选门户后统一改从本地服务按该门户取数，并清空/按门户隔离所有报错与统计缓存，不再拿别家的报错填进日报。"},
+      {"tag":"修复","title":"选昨天就采昨天，不再固定今天","desc":"jobApiScan 写死 todayStr()、一键生成又优先复用今天的上次统计。现在日期从日历/日期条/日报日期贯通到抓取参数，统计缓存按「门户+日期」存，今天的统计不会灌进昨天的日报。"}
+    ]
+  },
   "1.14.131": {
     "date": "2026-12-28",
     "summary": "用真实门户 102 条数据端到端复现并修掉「已取 20 / 共 102」与「今日登记为空」：mapLimit 空数组死等、请求通道与降级提示。",
@@ -908,8 +916,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.131';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.131'; }
+      return v?String(v):'1.14.132';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.132'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -2151,7 +2159,8 @@ OWB_CHANGELOG_END */
     (rows||[]).forEach(function(r){
       if(!r || !(r.tk||r.key) || r.err) return;
       if(!rowFailCols(r).length) return;
-      var t=ERR_TRY[r.tk||r.key]||0;
+      var etryKey=cacheTen()+'|'+String(r.tk||r.key);
+      var t=ERR_TRY[etryKey]||0;
       if(Date.now()-t<5*60*1000) return;
       need.push(r);
     });
@@ -2193,10 +2202,11 @@ OWB_CHANGELOG_END */
     /* 每轮巡检最多补 3 条接口行；同一行 2 分钟内不重复拉（以前每 60 秒对同一批失败任务重复发多请求） */
     var apiRows=need.filter(function(r){
       if(r.err || !r.api || !r.jobUuid) return false;
-      var t=ERR_API_TRY[r.tk||r.key]||0;
+      var ak=cacheTen()+'|'+String(r.tk||r.key);
+      var t=ERR_API_TRY[ak]||0;
       return Date.now()-t>=2*60*1000;
     }).slice(0,3);
-    apiRows.forEach(function(r){ ERR_API_TRY[r.tk||r.key]=Date.now(); });
+    apiRows.forEach(function(r){ ERR_API_TRY[cacheTen()+'|'+String(r.tk||r.key)]=Date.now(); });
     var todo=need.filter(function(r){ return !r.err && !r.api; });
     function afterApi(){
       if(!apiRows.length){ wrap(); return; }
@@ -2232,7 +2242,7 @@ OWB_CHANGELOG_END */
       if(!el || !el.isConnected) el=findRowEl(row);
       if(!el || !el.isConnected){ setTimeout(step, 0); return; }
       row.el=el;
-      ERR_TRY[row.tk||row.key]=Date.now();
+      ERR_TRY[cacheTen()+'|'+String(row.tk||row.key)]=Date.now();
       hoverGrab(row, el, function(txt){
         if(txt){ row.err=txt; setTimeout(step, 60); return; }
         clickGrab(row, el, function(txt2){
@@ -2246,6 +2256,7 @@ OWB_CHANGELOG_END */
 
   /* 老登记没存 jobUuid：按计划名去过去几天的运行记录里找回来 */
   function findJobUuidByName(name, days){
+    if(PP_SOURCE) return Promise.resolve('');
     name=String(name||'').trim();
     if(!name || !days.length) return Promise.resolve('');
     var tok=jobCtx().tok;
@@ -2283,6 +2294,8 @@ OWB_CHANGELOG_END */
   }
   function backfillErrDetails(cb){
     try{
+      /* 工作台选门户模式下报错已随运行记录一起来自本地服务，绝不能用浏览器 token 去补别家报错 */
+      if(PP_SOURCE){ if(cb) cb(); return; }
       if(Date.now()-LAST_ERR_BACKFILL<ERR_BACKFILL_TTL){ if(cb) cb(); return; }
       LAST_ERR_BACKFILL=Date.now();
       var todo=(state.records||[]).filter(function(r){
@@ -2370,8 +2383,8 @@ OWB_CHANGELOG_END */
   }
   function queryFirstRunDay(jid, days, cb){
     jid=String(jid||'');
-    if(!jid || !days.length){ if(cb) cb(''); return; }
-    var ck=jid+'@'+days.join(',');
+    if(PP_SOURCE || !jid || !days.length){ if(cb) cb(''); return; }
+    var ck=cacheTen()+'|'+jid+'@'+days.join(',');
     var c=FIRST_DAY_CACHE[ck];
     if(c && Date.now()-c.at<FIRST_DAY_TTL){ if(cb) cb(c.day||''); return; }
     var tok=jobCtx().tok;
@@ -2442,6 +2455,7 @@ OWB_CHANGELOG_END */
      归档日已经等于本批算出的首次日时跳过，避免每分钟重复请求。 */
   function backfillFirstRunDay(cb, urgent){
     try{
+      if(PP_SOURCE){ if(cb) cb(); return; }
       /* urgent=true（刚登记了新失败）时跳过节流，立刻去接口拉第一次运行日——
          否则这条记录会先显示在今天，要等 10 分钟后才纠正，看着就像「怎么抓都在今天」。 */
       if(!urgent && Date.now()-LAST_FIRST_BACKFILL<FIRST_BACKFILL_TTL){ if(cb) cb(); return; }
@@ -2983,7 +2997,20 @@ OWB_CHANGELOG_END */
     if(!code){ try{ code=String(storeGet(KEY_JOB_CODE,'')||''); }catch(e){} }
     return {tok:tok, code:code, ip:ip||'1'};
   }
+  /* ★通过工作台「切换门户」选中某个门户后，统一以本地 8765 服务当前活动门户为数据源：
+     浏览器 sessionStorage 里的 token 仍属于原来登录的门户，继续用它直读会把别家的任务/报错拉进来。 */
+  var PP_SOURCE=false;
+  function cacheTen(){ return String(scopeTenant()||viewTenant()||''); }
+  /* 切门户时把所有带门户味的缓存一次性清干净，杜绝上一家门户的报错/统计残留 */
+  function clearTenCaches(){
+    ERR_API_CACHE={}; ERR_ITEMS_CACHE={}; ERR_TRY={}; ERR_API_TRY={};
+    try{ PAST_HIST_CACHE={}; }catch(e){}
+    try{ FIRST_DAY_CACHE={}; }catch(e){}
+    try{ SCRAPE_BY_DAY={}; }catch(e){}
+  }
+  var SCRAPE_BY_DAY={}, SCRAPE_DAY_TTL=10*60*1000;
   function jobApiReady(){
+    if(PP_SOURCE) return true;
     var c=jobCtx();
     /* 只看令牌和菜单号在不在：油猴沙箱里的 location.hostname 不一定等于页面地址 */
     return !!(c.tok && c.code);
@@ -3168,13 +3195,13 @@ OWB_CHANGELOG_END */
       for(var k=0;k<Math.min(limit,arr.length);k++) next();
     });
   }
-  function jobApiScan(cb, onHist, onPhase){
+  function jobApiScanDirect(cb, onHist, onPhase, useDay){
     function phase(s){ try{ if(typeof onPhase==='function') onPhase(s); }catch(e){} }
     phase('读第 1 页');
     var c=jobCtx();
     if(!c.tok || !c.code){ if(cb) cb(null); return; }
     try{ storeSet(KEY_JOB_CODE,c.code); }catch(e){}
-    var day=todayStr();
+    var day=String(useDay||'').slice(0,10)||todayStr();
     var org=(location.origin && location.origin!=='null')?location.origin:'https://dep.ai-indeed.com';
     var url=org+'/frameWorkPortal/opt/qymall/1.0.0/job/record/new';
     var H={'Content-Type':'application/json','auth_token':'Bearer '+c.tok,'menuCode':c.code};
@@ -3336,14 +3363,14 @@ OWB_CHANGELOG_END */
           }
           var histRows=[], missing=[];
           pastDays.forEach(function(hd){
-            var hck=String(c.code||'')+'|'+hd, hc=PAST_HIST_CACHE[hck];
+            var hck=cacheTen()+'|'+String(c.code||'')+'|'+hd, hc=PAST_HIST_CACHE[hck];
             if(hc && Date.now()-hc.at<PAST_HIST_TTL) histRows=histRows.concat(histRowsOf({records:hc.records||[]},hd));
             else missing.push(hd);
           });
           if(missing.length){
             mapLimit(missing,2,function(hd){
               return histFetchAll(hd).then(function(cache){
-                PAST_HIST_CACHE[String(c.code||'')+'|'+hd]=cache;
+                PAST_HIST_CACHE[cacheTen()+'|'+String(c.code||'')+'|'+hd]=cache;
                 return histRowsOf({records:cache.records},hd);
               }).catch(function(){ return []; });
             }).then(function(hc2){
@@ -3397,7 +3424,7 @@ OWB_CHANGELOG_END */
       var pt=res.total||cnt, incomplete=(cnt<pt);
       var out={ ok:cnt>0, total:pt, pageTotal:pt, rows:cnt, success:sc, running:rc, pending:pc,
         failed:incomplete?fc:Math.max(fc,pt-sc-rc-pc-fc), incomplete:incomplete,
-        rowList:rowList, statusBreak:br, explicitFailed:fc, via:'api', diag:res.diag||'',
+        rowList:rowList, statusBreak:br, explicitFailed:fc, via:'api', day:day, diag:res.diag||'',
         msg:'接口直读 '+cnt+(pt?('/'+pt):'')+' 条运行记录（未翻动页面）' };
       try{
         /* ★每 60 秒巡检不再重扫 localStorage / 整页 DOM 来识别门户：portalProbe 已每 15 秒维护 state.portal；
@@ -3417,6 +3444,86 @@ OWB_CHANGELOG_END */
       var em=(e&&e.name?e.name+': ':'')+((e&&e.message)||'未知错误');
       if(cb) cb({ ok:false, apiErr:true, msg:'运行记录接口直读失败：'+em });
     });
+  }
+
+  /* ★工作台选门户后：只从本地 8765 服务当前活动门户读取指定日期的运行记录。
+     本地服务已按 tenantId 切好账密/token，返回的 tenantName 与 rows 全部属于该门户该天，
+     彻底杜绝「浏览器登录的是 A、工作台选了众唯安、却拉到 A 的任务与报错」。 */
+  function ppOverviewToOut(ov, day){
+    var ten=String((ov&&ov.tenantName)||'');
+    if(!ov || ov.ok===false || !Array.isArray(ov.rows)) throw new Error('运行概览接口未返回明细');
+    var rowList=[], sc=0, rc=0, pc=0, fc=0, br={};
+    ov.rows.forEach(function(r){
+      var cd=r.codes||{}, lb=r.labels||{}, lf=String(lb.file||''), ld=String(lb.db||'');
+      /* 直接用 8765 判好的 result（ok/fail/running/pending），不要拿 codes 重推状态：
+         codes.file=3 在「校验中」其实是运行中，labels.db=「入库中」其实是入库成功。 */
+      var res=String(r.result||'');
+      var label=(res==='fail'?'运行失败':(res==='running'?'运行中':(res==='pending'?'待运行':'已完成')));
+      var ftxt, stxt;
+      if(res==='fail'){
+        ftxt=/异常|失败/.test(lf)?'运行失败':'已完成';
+        stxt=/异常|失败/.test(ld)?'入库失败':(cd.db===4?'入库异常':'成功');
+      }else if(res==='running'){
+        ftxt='运行中'; stxt='待运行';
+      }else if(res==='pending'){
+        ftxt='待运行'; stxt='待运行';
+      }else{
+        ftxt='已完成'; stxt='成功';
+      }
+      var jd=judgeCols(ftxt,stxt);
+      if(jd.st==='success') sc++; else if(jd.st==='running') rc++; else if(jd.st==='pending') pc++; else if(jd.st==='failed') fc++;
+      br[label]=(br[label]||0)+1;
+      var nm=String(r.jobName||''), sp=String(r.storeName||'');
+      var key=nm+'|'+sp+'|'+String(r.start||'')+'|'+String(r.jobUuid||'');
+      /* 具体报错：优先失败那次运行的 detail/reason，再退 rawReason / 汇总 reason，不掺通用排查建议 */
+      var why='';
+      (r.runs||[]).forEach(function(run){
+        if(why) return;
+        if(/FAIL|失败|异常|终止|丢失/i.test(String(run.s||'')) || /失败|异常|错误/.test(String(run.detail||run.reason||''))){
+          why=String(run.detail||run.reason||'').trim();
+        }
+      });
+      if(!why) why=String(r.rawReason||'').trim();
+      if(!why && r.reason && !/^采集与校验/.test(String(r.reason))) why=String(r.reason).trim();
+      var row={ key:key, tk:nm+'|'+sp, st:jd.st, name:nm, shop:sp,
+        ftxt:ftxt, stxt:stxt, label:label, fk:jd.f, sk:jd.s, fcols:jd.failCols,
+        err:why||'', ec:Number(r.errCnt)||0, api:true, jobUuid:r.jobUuid||'',
+        planType:'', start:r.start||'', end:r.end||'', tabDay:day, tenant:ten };
+      if(why) row.errItems=[{shop:sp||'未标店铺', app:'连接器', why:why.slice(0,200), code:'', day:day}];
+      rowList.push(row);
+    });
+    var total=Number(ov.total!=null?ov.total:ov.count)||rowList.length;
+    /* 四类统计优先用 8765 概览顶层口径（与监控看板完全一致），合计对不上时才按明细行算 */
+    var tSc=Number(ov.okRows), tRc=Number(ov.running), tPc=Number(ov.waitRows), tFc=Number(ov.fail);
+    var useTop=[tSc,tRc,tPc,tFc].every(function(v){ return isFinite(v) && v>=0; }) && (tSc+tRc+tPc+tFc===total);
+    var outSc=useTop?tSc:sc, outRc=useTop?tRc:rc, outPc=useTop?tPc:pc, outFc=useTop?tFc:fc;
+    return { ok:rowList.length>0, total:total, pageTotal:total, rows:rowList.length,
+      success:outSc, running:outRc, pending:outPc, failed:outFc, incomplete:false,
+      rowList:rowList, statusBreak:br, explicitFailed:outFc, via:'pp', day:day,
+      tenant:ten, msg:'本地服务 '+ten+' · '+day+'：'+rowList.length+'/'+total+' 条运行记录' };
+  }
+  function ppScan(day, cb, onPhase){
+    try{ if(typeof onPhase==='function') onPhase('读取本地服务门户数据'); }catch(e){}
+    var ck=cacheTen()+'|'+day, hit=SCRAPE_BY_DAY[ck];
+    if(hit && Date.now()-hit.at<SCRAPE_DAY_TTL){ if(cb) cb(hit.out); return; }
+    ppReq('/api/qsb/run/overview?date='+encodeURIComponent(day),'GET').then(function(ov){
+      if(!ov || ov.ok===false || !Array.isArray(ov.rows)) throw new Error((ov&&ov.error)||'运行概览不可用');
+      var ten=String(ov.tenantName||'');
+      if(ten && !tnSame(ten, scopeTenant())) portalApply(ten, '');
+      var out=ppOverviewToOut(ov, day);
+      SCRAPE_BY_DAY[cacheTen()+'|'+day]={at:Date.now(), out:out};
+      if(cb) cb(out);
+    }).catch(function(e){
+      /* ★不退回浏览器直读：那用的是另一个门户的 token，正是串门户的根源 */
+      if(cb) cb({ ok:false, apiErr:true, day:day,
+        msg:'本地服务当前门户「'+(cacheTen()||'未知')+'」'+day+' 运行概览读取失败：'+((e&&e.message)||'未知')
+          +'（为避免串门户，未改用浏览器登录门户的接口）' });
+    });
+  }
+  function jobApiScan(cb, onHist, onPhase, useDay){
+    var day=String(useDay||'').slice(0,10)||todayStr();
+    if(PP_SOURCE){ ppScan(day, cb, onPhase); return; }
+    jobApiScanDirect(cb, onHist, onPhase, day);
   }
 
   /* ===== 运行详情 → 运行结果：拿按天/按连接器的具体报错 =====
@@ -3442,8 +3549,9 @@ OWB_CHANGELOG_END */
   function mergeErrItems(a, b){
     return dedupeErrItems((a||[]).concat(b||[]));
   }
+  function errCacheKey(jobUuid, start){ return cacheTen()+'|'+String(jobUuid||'')+'|'+String(start||''); }
   function errItemsFor(jobUuid, start){
-    try{ return dedupeErrItems(ERR_ITEMS_CACHE[String(jobUuid||'')+'|'+String(start||'')]||[]).slice(0,40); }catch(e){ return []; }
+    try{ return dedupeErrItems(ERR_ITEMS_CACHE[errCacheKey(jobUuid,start)]||[]).slice(0,40); }catch(e){ return []; }
   }
   /* ★把 work/result/new 的原始明细拆成「店铺 × 连接器 → 具体报错」结构化列表，
      供登记卡片折叠展开看细节（err 聚合字符串仍保留给日报/工时/钉钉）。 */
@@ -3528,7 +3636,8 @@ OWB_CHANGELOG_END */
     return out.length>420?out.slice(0,420)+'…':out;
   }
   function jobErrDetail(row){
-    var key=String(row.jobUuid||'')+'|'+String(row.start||'');
+    if(PP_SOURCE) return Promise.resolve('');
+    var key=errCacheKey(row.jobUuid, row.start);
     if(!row.jobUuid) return Promise.resolve('');
     var c=ERR_API_CACHE[key];
     /* 空结果只缓存 45 秒：以前超时/失败也按 5 分钟缓存空字符串，导致这段时间一直显示「接口未返回具体报错」 */
@@ -3620,11 +3729,13 @@ OWB_CHANGELOG_END */
   }
 
   /* 跨页抓取：页面分页时自动翻页，按行指纹去重汇总全量 */
-  function scrapeAll(cb, onHist, onPhase){
+  function scrapeAll(cb, onHist, onPhase, day){
     /* 首选：接口直读全天数据，分页也在后端完成，完全不碰你的页面 */
     if(jobApiReady()){
       jobApiScan(function(d){
         if(d && d.ok){ if(cb) cb(d); return; }
+        /* 工作台选门户模式失败时不读浏览器 DOM（那是另一个门户的页面，会串） */
+        if(PP_SOURCE){ if(cb) cb(d); return; }
         /* 接口异常兜底：
            - 页面在前台（你可能正在操作）→ 只读当前页，绝不翻页打扰
            - 页面在后台（你没在看）      → 允许 DOM 翻页补全，保证拿到全部任务 */
@@ -3635,7 +3746,7 @@ OWB_CHANGELOG_END */
           return;
         }
         domScrapeAll(cb, d);
-      }, onHist, onPhase);
+      }, onHist, onPhase, day);
       return;
     }
     /* 接口未就绪（没登录/不在门户页）：同样只在后台才允许 DOM 翻页 */
@@ -3976,6 +4087,25 @@ OWB_CHANGELOG_END */
     /* auto=脚本自己在「跟到今天」时调的，不算用户手动选过；用户点日历/预约/今天 才算选过 */
     if(!auto) state.dayPicked=true;
     try{ storeSet('owb_day_v1', state.viewDay); }catch(e){}
+    /* 日期条/日历与日报配置日期保持同步，一键生成就按这个日期采集 */
+    try{
+      var sd=S('r-startDate'), ed=S('r-endDate');
+      if(sd) sd.value=state.viewDay;
+      if(ed) ed.value=state.viewDay;
+      storeSet('tk_day_v1', (state.viewDay && state.viewDay!==todayStr()) ? state.viewDay : '');
+    }catch(e){}
+    try{
+      if(PP_SOURCE && state.viewDay && state.ppOverview && state.ppOverview.date!==state.viewDay){
+        ppReq('/api/qsb/run/overview?date='+encodeURIComponent(state.viewDay),'GET').then(function(ov){
+          if(ov && ov.ok!==false){
+            state.ppOverview={ date:ov.date||state.viewDay, tenantId:ov.tenantId||'', tenantName:ov.tenantName||'',
+              total:(ov.total!=null?ov.total:ov.count)||0, ok:ov.okRows||0, fail:ov.fail||0,
+              running:ov.runRows||0, pending:ov.waitRows||0 };
+            renderPortalBar();
+          }
+        }).catch(function(){});
+      }
+    }catch(e){}
     try{ cfApplyToDay(); }catch(e){}
     try{ renderRecords(); renderWorklog(); }catch(e){}
     scrollRegTop();
@@ -4210,8 +4340,10 @@ OWB_CHANGELOG_END */
       /* 登录门户真的变了：清掉之前手动选择查看的门户，回到新登录门户 */
       if(state.viewPortal){ state.viewPortal=''; try{ storeSet('view_portal_v1',''); }catch(e){} }
       try{ if(scraping) scrapeAbort=true; }catch(e){}
-      /* 上一条门派的抓取数字/日报预览不能继续显示，否则会误当成新门户的 */
-      state.lastScrape=lastScrapeLoad(t, true); state.lastScrapeAt=0;
+      /* 上一条门派的抓取数字/报错明细/日报预览不能继续显示，否则会误当成新门户的 */
+      try{ clearTenCaches(); }catch(e){}
+      state.lastScrape=lastScrapeLoad(t, true, todayStr()); state.lastScrapeAt=0;
+      state.ppOverview=null;
       try{ renderBanner(state.lastScrape); renderScrapeInfo(state.lastScrape); }catch(e){}
       /* ★切到新租户后立刻自动巡检一次，不必等 60 秒或手动点「重新抓取」 */
       setTimeout(function(){ try{ monScan(true); }catch(e){} }, 2500);
@@ -5582,16 +5714,17 @@ OWB_CHANGELOG_END */
   function lastScrapeSave(d){
     try{
       if(!d || !d.ok) return;
-      var o={at:Date.now(), ok:true, tenant:d.tenant||scopeTenant()||''};
+      var o={at:Date.now(), ok:true, tenant:d.tenant||scopeTenant()||'', day:String(d.day||todayStr()).slice(0,10)};
       ['total','pageTotal','rows','success','running','pending','failed','explicitFailed',
        'incomplete','statusBreak','tenant','operator','via','msg','apiErr','diag'].forEach(function(k){ o[k]=d[k]; });
       storeSet(KEY_LAST_SCRAPE,o);
     }catch(e){}
   }
-  function lastScrapeLoad(ten, stale){
+  function lastScrapeLoad(ten, stale, day){
     try{
       var o=storeGet(KEY_LAST_SCRAPE,null);
       if(!o || !o.ok || Date.now()-(o.at||0)>(stale?72:12)*3600*1000) return null;
+      if(day && o.day && o.day!==day) return null;
       if(ten && o.tenant && !tnSame(o.tenant,ten)) return null;
       if(stale){ var c={}; for(var k in o){ if(Object.prototype.hasOwnProperty.call(o,k)) c[k]=o[k]; } c.__stale=true; return c; }
       return o;
@@ -7676,6 +7809,8 @@ OWB_CHANGELOG_END */
   function pickPortal(tid, name, all){
     closePortalPicker();
     if(all){
+      PP_SOURCE=false;
+      try{ clearTenCaches(); }catch(e){}
       state.scopeAll=true; state.viewPortal='';
       try{ storeSet(KEY_VP,''); }catch(e){}
       renderPortalBar(); renderRecords(); renderWorklog(); renderTickets(); renderFeedback();
@@ -7691,6 +7826,8 @@ OWB_CHANGELOG_END */
     renderPortalBar(); renderRecords(); renderWorklog(); renderTickets(); renderFeedback();
     if(!tid){
       if(!state.viewPortal){
+        PP_SOURCE=false;
+        try{ clearTenCaches(); }catch(e){}
         toast('已回到当前登录门户：'+(lg||'未识别'));
         /* 回到当前登录门户时用已有接口刷新该门户数据 */
         try{ cfFetch(); }catch(e){}
@@ -7705,6 +7842,13 @@ OWB_CHANGELOG_END */
     ppReq('/api/portal/switch','POST',{tenantId:tid}).then(function(j){
       var st=j||{};
       nm=st.tenantName||st.activeName||nm;
+      /* ★统一数据源：清掉上一家门户的报错/统计缓存，作用域直接同步为所选门户，
+         后续抓取走本地服务该门户接口，不再用浏览器旧 token 读别家数据 */
+      PP_SOURCE=true;
+      state.viewPortal='';
+      try{ storeSet(KEY_VP,''); }catch(e){}
+      try{ clearTenCaches(); }catch(e){}
+      try{ portalApply(nm, ''); }catch(e){}
       toast('监控系统已切到门户：'+nm+'，正在拉当日运行概览…');
       var d=viewDay()||todayStr();
       return ppReq('/api/qsb/run/overview?date='+encodeURIComponent(d),'GET').then(function(ov){
@@ -9056,7 +9200,7 @@ OWB_CHANGELOG_END */
     if(monBusy) return;
     if(scraping) return;
     /* 手动点巡检时清掉「5 分钟内不重试」和报错结果缓存，保证每次都重新试着读报错 */
-    if(!auto){ ERR_TRY={}; try{ ERR_API_CACHE={}; }catch(e){} LAST_ERR_BACKFILL=0; }
+    if(!auto){ try{ clearTenCaches(); }catch(e){} ERR_TRY={}; ERR_API_CACHE={}; LAST_ERR_BACKFILL=0; }
     /* 浏览器标签切到后台时不翻页，回来再补 */
     if(auto && document.hidden) return;
     /* 只有走 DOM 翻页兜底时才给门户表单让路；接口直读完全不碰页面，不该因此跳过巡检
@@ -9180,11 +9324,14 @@ OWB_CHANGELOG_END */
        否则 60 秒定时巡检会把同一个门户接口叠出好几轮请求，越积越慢。 */
     if(scraping) return null;
     opts=opts||{};
+    var day=String(opts.day||'').slice(0,10)||todayStr();
     scraping=true; scrapeAbort=false;
     var box=S('owb-scrape-info'), bn=S('owb-banner');
-    /* ★先秒显上次成功统计，新结果在后台静默刷新好了再覆盖：面板绝不再空屏等十几秒 */
-    var cached=state.lastScrape;
-    var showStale=!!(cached && cached.ok);
+    /* ★先秒显上次成功统计，新结果在后台静默刷新好了再覆盖：面板绝不再空屏等十几秒
+       仅当同门户、同一天时才复用缓存，避免把今天的统计秒显成昨天的 */
+    var cached=(day===todayStr())?state.lastScrape:null;
+    var showStale=!!(cached && cached.ok && (!cached.tenant || !cacheTen() || tnSame(cached.tenant,cacheTen()))
+      && (!cached.day || cached.day===day));
     if(showStale){
       try{
         var stale={}; for(var sk in cached){ if(Object.prototype.hasOwnProperty.call(cached,sk)) stale[sk]=cached[sk]; }
@@ -9195,7 +9342,7 @@ OWB_CHANGELOG_END */
     var progress=null, t0=Date.now(), curPhase='读第 1 页';
     function paintWait(){
       var sec=Math.round((Date.now()-t0)/1000);
-      var tip='正在直读运行记录接口（不翻页、不动你的页面）… '+sec+'s · '+curPhase;
+      var tip='正在读取 '+day+' 的运行记录（不翻页、不动你的页面）… '+sec+'s · '+curPhase;
       if(box) box.innerHTML='<div style="color:#64748b;font-size:12px">'+tip+'</div>';
       if(bn) bn.innerHTML=tip;
     }
@@ -9214,11 +9361,13 @@ OWB_CHANGELOG_END */
          那部分继续在后台跑，跑完再更新卡片与日报，界面不再空屏等十几秒。 */
       if(progress) clearInterval(progress);
       if(d.ok){
+        if(!d.day) d.day=day;
         state.lastScrape=d; state.lastScrapeAt=Date.now();
-        lastScrapeSave(d);
+        if(d.day===todayStr()) lastScrapeSave(d);
+        else SCRAPE_BY_DAY[cacheTen()+'|'+d.day]={at:Date.now(), out:d};
         renderScrapeInfo(d); renderBanner(d);
         if(!opts.noReport){ try{ applyScrapeToReport(d); }catch(e){} }
-        if(!silent) toast('已汇总 '+d.rows+'/'+(d.pageTotal||d.total)+' 条运行记录');
+        if(!silent) toast('已汇总 '+d.day+' '+d.rows+'/'+(d.pageTotal||d.total)+' 条运行记录');
       }
       function finish(){
         if(finished) return; finished=true;
@@ -9245,7 +9394,7 @@ OWB_CHANGELOG_END */
     }, function(histRows){
       /* 后台补拉到的历史日：只用来判断旧失败是否恢复，不阻塞界面与日报 */
       try{ monProcessRows(histRows, {ok:true, tenant:scopeTenant()||''}); }catch(e){}
-    }, function(s){ curPhase=s; paintWait(); });
+    }, function(s){ curPhase=s; paintWait(); }, day);
     return true;
   }
 
@@ -9253,6 +9402,8 @@ OWB_CHANGELOG_END */
   /* 把抓取结果直接落入日报配置与预览 */
   function applyScrapeToReport(d){
     if(!d || !d.ok) return;
+    /* ★统计日期必须和当前所选日期一致，绝不能把今天的统计灌进昨天的日报 */
+    if(d.day && viewDay() && d.day!==viewDay()) return;
     /* 正在查看别的门户时，当前登录门户的页面统计不能写进日报（会串门户） */
     if(state.viewPortal && scopeTenant() && !tnSame(state.viewPortal, scopeTenant())) return;
     var rp = state.report || defReport();
@@ -9332,20 +9483,30 @@ OWB_CHANGELOG_END */
   }
 
   function generate(){
-    /* ★秒出日报：手上只要有上次成功统计就立刻生成预览，不等门户接口；
-       超过 30 秒才顺手在后台刷新一次，刷完自动覆盖，绝不让人干等。 */
-    if(state.lastScrape && state.lastScrape.ok){
-      try{ generateWith(state.lastScrape); }catch(e){}
-      if((Date.now()-(state.lastScrapeAt||0))<30000) return;
-      doScrape(true, function(d){ if(d && d.ok) generateWith(d); }, {noReport:true});
+    /* ★严格按当前所选日期采集：选昨天就只拉昨天，绝不复用今天的统计 */
+    var day=viewDay()||todayStr();
+    var ck=cacheTen()+'|'+day, hit=SCRAPE_BY_DAY[ck];
+    if(day===todayStr()){
+      var c=state.lastScrape;
+      /* ★秒出日报：同门户、同一天的上次统计立刻出预览；
+         超过 30 秒才在后台刷新一次，刷完自动覆盖，绝不让人干等。 */
+      if(c && c.ok && (!c.day || c.day===day) && (!c.tenant || !cacheTen() || tnSame(c.tenant,cacheTen()))){
+        try{ generateWith(c); }catch(e){}
+        if((Date.now()-(state.lastScrapeAt||0))<30000) return;
+      }
+      if(hit && Date.now()-hit.at<SCRAPE_DAY_TTL){ try{ generateWith(hit.out); }catch(e){} return; }
+      doScrape(true, function(d){ if(d && d.ok) generateWith(d); }, {noReport:true, day:day});
       return;
     }
-    toast('正在汇总页面全部运行记录…');
-    doScrape(false, function(d){ generateWith(d); }, {noReport:true});
+    if(hit && Date.now()-hit.at<SCRAPE_DAY_TTL){ try{ generateWith(hit.out); }catch(e){} return; }
+    toast('正在按所选日期 '+day+' 采集运行记录…');
+    doScrape(true, function(d){ generateWith(d); }, {noReport:true, day:day});
   }
 
   function generateWith(d){
     d=d||{ok:false};
+    /* 日期不符的统计一律不进日报（例如今天的缓存被误传给昨天） */
+    if(d.ok && d.day && d.day!==(viewDay()||todayStr())) d={ok:false, day:d.day};
     /* 正在查看别的门户时，不使用当前登录门户的页面统计，只用该门户自己的登记记录生成 */
     if(state.viewPortal && scopeTenant() && !tnSame(state.viewPortal, scopeTenant())) d={ok:false};
     /* ★生成前把当天客户群反馈同步进登记：与运行失败、工单一起进日报问题统计与工时 */
@@ -9952,11 +10113,12 @@ OWB_CHANGELOG_END */
       el.oninput=function(){ readReportForm(); updateFailed(); renderPreview(); };
       el.onchange=function(){
         readReportForm(); updateFailed(); renderPreview();
-        /* 改了日报日期：工单同步也跟着那天走（不改就是当天） */
+        /* 改了日报日期：日期条、工单同步与一键生成采集日期一起跟过去 */
         if(k==='endDate'){
           try{
             var v=String((S('r-endDate')||{}).value||'').trim();
-            storeSet('tk_day_v1', (v && tkDayOf(v)!==todayStr()) ? (tkDayOf(v)||'') : '');
+            if(/^\d{4}-\d{2}-\d{2}$/.test(v) && v!==viewDay()) setViewDay(v);
+            else storeSet('tk_day_v1', (v && tkDayOf(v)!==todayStr()) ? (tkDayOf(v)||'') : '');
           }catch(e){}
         }
       };
