@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         运维日报工作台 · 电商门户注入版
 // @namespace    http://tampermonkey.net/
-// @version      1.14.132
+// @version      1.14.133
 // @description  电商门户注入工作台：内嵌内容区页面，直读运行记录接口一次取全天全量数据并填入日报，自动识别租户与登录账号；同时统计客户群反馈问题
 // @author       WorkBuddy
 // @match        https://dep.ai-indeed.com/*
@@ -31,6 +31,15 @@
 
 /* OWB_CHANGELOG_BEGIN
 {
+  "1.14.133": {
+    "date": "2026-12-31",
+    "summary": "取数宝门户恢复成功后不再保留原报错，改为本地永久记忆首次报错：恢复只把状态改「已处理」、原报错继续留在记录与日报；只有后续报别的错误才新增一条，历史报错不消失。",
+    "items": [
+      {"tag":"修复","title":"首次报错本地永久记忆，门户不再返回也能补回","desc":"按门户+任务(workUuid/jobUuid/计划名)建立持久报错记忆，首次拉到原文后永久锁定；门户恢复后报错清空时，脚本从本地记忆补回原因，登记卡片与日报不再丢报错。"},
+      {"tag":"修复","title":"恢复只改状态，报别的错才新增记录","desc":"恢复成功仅把状态改为「已处理」并保留原报错；同任务后续报不同错误时新登记一条「处理中」，原已处理记录与报错原样保留；同错误复发不重开、不覆盖原文。"},
+      {"tag":"优化","title":"入库超时/SQL 报错日报可见关键原因","desc":"针对 #StatementCallback + Communications link failure + 文件补偿失败这类入库超时报错，日报原因保留「入库超时/连接中断/文件补偿失败」等关键短语，不再只显示 #StatementCallback。"}
+    ]
+  },
   "1.14.132": {
     "date": "2026-12-29",
     "summary": "修掉「选了门户却拉到别的门户报错」和「选昨天仍采集今天」：切换门户后以本地服务当前门户为唯一数据源，所有抓取/报错缓存按门户+日期隔离，一键生成严格按所选日期采样。",
@@ -916,8 +925,8 @@ OWB_CHANGELOG_END */
   var VER=(function(){
     try{
       var v=(typeof GM_info!=='undefined' && GM_info.script && GM_info.script.version)||'';
-      return v?String(v):'1.14.132';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
-    }catch(e){ return '1.14.132'; }
+      return v?String(v):'1.14.133';   /* 没有油猴环境（如本地直接引脚本）时的回落值，需与 @version 保持一致 */
+    }catch(e){ return '1.14.133'; }
   })();
 
   /* ===== 安装版本标记：必须早于任何「跳过注入」的提前 return =====
@@ -3007,6 +3016,8 @@ OWB_CHANGELOG_END */
     try{ PAST_HIST_CACHE={}; }catch(e){}
     try{ FIRST_DAY_CACHE={}; }catch(e){}
     try{ SCRAPE_BY_DAY={}; }catch(e){}
+    /* 报错记忆按门户隔离存盘：切门户只重载内存，不清历史留底 */
+    try{ ERR_MEM=null; ERR_MEM_SEEDED=false; }catch(e){}
   }
   var SCRAPE_BY_DAY={}, SCRAPE_DAY_TTL=10*60*1000;
   function jobApiReady(){
@@ -3143,10 +3154,15 @@ OWB_CHANGELOG_END */
     var tk=String(row.tk||row.key||''), day=String(row.tabDay||row.histDay||'').slice(0,10)||todayStr();
     if(!tk) return;
     var m=everFailLoad(), k=everFailKey(tk,day);
+    /* ★门户恢复后可能不再返回报错：保留首次报错，不因本次 err 为空而抹掉 */
+    var prevErr=(m[k] && m[k].err) || '';
+    if(!prevErr){
+      try{ var mem=errMemLookup(row,null,tk); if(mem && mem.err) prevErr=mem.err; }catch(e){}
+    }
     m[k]={ at:Date.now(), tk:tk, day:day, ten:everFailTen(),
       name:row.name||'', shop:row.shop||'', jobUuid:row.jobUuid||'',
       cols:cols.join(' + '), ftxt:row.ftxt||'', stxt:row.stxt||'',
-      ec:Number(row.ec)||0, err:row.err||'' };
+      ec:Number(row.ec)||0, err:row.err||prevErr };
     everFailSaveSoon();
   }
   function everFailGet(tk, day){
@@ -8079,13 +8095,27 @@ OWB_CHANGELOG_END */
     var s=String(e==null?'':e).replace(/\u00a0/g,' ').replace(/\s+/g,' ').trim();
     if(!s) return '';
     s=s.replace(/^具体报错\s*[:：]\s*/,'');
-    var mw=/失败原因\s*[:：]\s*([\s\S]+)$/.exec(s) || /错误原因\s*[:：]\s*([\s\S]+)$/.exec(s) || /异常原因\s*[:：]\s*([\s\S]+)$/.exec(s);
+    var mw=/失败原因\s*[:：]\s*([\s\S]+)$/.exec(s) || /错误原因\s*[:：]\s*([\s\S]+)$/.exec(s) || /异常原因\s*[:：]\s*([\s\S]+)$/.exec(s)
+      || /(?:^|[;；])\s*原因\s*[:：]\s*([\s\S]+)$/.exec(s);
     var why=mw?mw[1].trim():'';
     if(!why){
       /* 没有「失败原因」字段时，把连接器那一段剥掉，剩下的话才是错误 */
       why=s.replace(/连接器\s*[:：]\s*([\[【][^\]】]*[\]】]|[^；;，,]+)\s*[；;，,]?/g,'');
     }
     if(!why) return '';
+    /* ★入库超时 / 文件补偿失败：原文是「#StatementCallback; SQL [...]; Communications link failure ...; 文件补偿失败」，
+       若先按「;」取第一段只会剩 #StatementCallback（甚至元数据 exeOrderUuid），真正原因反被吞掉。
+       所以先按整段提炼可读核心短语，再走通用分段逻辑。 */
+    if(/StatementCallback|Communications link failure|文件补偿失败|SQL\s*\[/i.test(why)){
+      var bits=[];
+      if(/Communications link failure|link failure|连接.*(中断|失败|超时)/i.test(why)) bits.push('入库超时（数据库连接中断）');
+      else if(/SQL\s*\[/i.test(why)) bits.push('入库 SQL 执行失败');
+      else bits.push('入库异常');
+      if(/文件补偿失败/.test(why)) bits.push('文件补偿失败');
+      var tm=/SQL\s*\[\s*(DELETE|INSERT|UPDATE)\s+FROM\s+([A-Za-z0-9_]+)/i.exec(why);
+      if(tm) bits.push(tm[1].toUpperCase()+' '+tm[2]);
+      return bits.join('；');
+    }
     /* 接口会把多天 / 多个连接器的原因用「；」叠在一起（每条还带日期），全带上就是一坨。
        日报只留第一条原因，重复次数由汇总层统计。 */
     var segs=String(why).split(/[；;]/), picked='';
@@ -8102,6 +8132,114 @@ OWB_CHANGELOG_END */
     /* 平台原文常是「风控滑块验证码-请您稍后重试」，把中间那根横线顺成人话 */
     why=why.replace(/([\u4e00-\u9fa5])\s*[-—–]\s*(?=[\u4e00-\u9fa5])/g,'$1，');
     return why.replace(/[。；;]+$/,'');
+  }
+
+  /* 错误指纹：判断「后续是不是报了别的错误」。
+     剥掉每次运行都会变的 exeOrderUuid / JOB_WORK_UUID / SQL 字面量 / 日期 / 耗时 / 长数字，
+     只留错误类型与关键短语——同一次入库超时次日复现仍是同一错误，换成别的异常则是新错误。 */
+  function errCore(s){
+    var t=String(s==null?'':s).replace(/\u00a0/g,' ').replace(/\s+/g,' ').trim();
+    if(!t) return '';
+    t=t.replace(/(?:exeOrderUuid|job_work_uuid|JOB_WORK_UUID|workUuid|jobUuid|appId|shopId|planId|storeId)\s*[:=]\s*['"]?[A-Za-z0-9&_-]+['"]?/gi,'');
+    t=t.replace(/The last packet (?:successfully )?(?:received|sent)[^;；。]*/gi,'');
+    t=t.replace(/20\d{2}[-/.年]\d{1,2}[-/.月]\d{1,2}(?:日)?/g,'');
+    t=t.replace(/\b\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?\b/g,'');
+    t=t.replace(/'[^']*'/g,"''");
+    t=t.replace(/[（(][^）)]{0,140}[）)]/g,'');
+    t=t.replace(/\b[A-Za-z0-9_]{24,}\b/g,'#ID#');
+    t=t.replace(/\b\d{3,}\b/g,'#N#');
+    t=t.toLowerCase().replace(/[\s,，;；:：|、\[\]=]+/g,'|').replace(/\|+/g,'|').replace(/^\||\|$/g,'');
+    return t.slice(0,360);
+  }
+  function sameErrCode(a, b){
+    var x=errCore(a), y=errCore(b);
+    if(!x || !y) return true;   /* 任一侧没抓到原文时，不因此拆成新问题 */
+    if(x===y) return true;
+    return x.indexOf(y)>=0 || y.indexOf(x)>=0;
+  }
+  function firstErrOf(r){
+    return String((r && (r.firstErr || r.err)) || '');
+  }
+
+  /* ===== 首次报错永久记忆（门户恢复成功后原报错会被清掉，本地留底） =====
+     取数宝门户在任务恢复成功后不再保存上次的报错：后面再拉这个任务只有成功态，
+     第一次拉到的具体原因就消失了。所以第一次抓到报错时按「门户 + 任务」永久记住，
+     之后无论门户是否还返回，都能把原报错补回登记卡片与日报；恢复只改状态，不抹原因。 */
+  var KEY_ERR_MEM='err_memory_v1', ERR_MEM=null, ERR_MEM_SEEDED=false;
+  function errMemLoad(){
+    if(ERR_MEM) return ERR_MEM;
+    var o=storeGet(KEY_ERR_MEM,null);
+    ERR_MEM=(o && typeof o==='object' && o.items) ? o : {items:{}, at:0};
+    return ERR_MEM;
+  }
+  function errMemKey(ten, kind, val){
+    val=String(val||'').trim();
+    return val ? (String(ten||'')+'|'+kind+'|'+val) : '';
+  }
+  function errMemKeys(row, d, tk){
+    var ten=String((d&&d.tenant)||scopeTenant()||cacheTen()||''), keys=[];
+    function add(kind, val){ var k=errMemKey(ten,kind,val); if(k && keys.indexOf(k)<0) keys.push(k); }
+    add('work', row && row.workUuid);
+    add('job', row && row.jobUuid);
+    add('task', tk || (row && row.tk));
+    if(row && row.name) add('name', row.name);
+    return keys;
+  }
+  function errMemRemember(row, d, tk){
+    var err=String((row && row.err)||'').trim();
+    if(!err) return false;
+    var m=errMemLoad(), keys=errMemKeys(row,d,tk), now=Date.now(), changed=false;
+    var entry={ err:err, errItems:dedupeErrItems((row&&row.errItems)||[]),
+      firstAt:now, lastAt:now, taskName:String((row&&row.name)||''),
+      taskShop:String((row&&row.shop)||''), jobUuid:String((row&&row.jobUuid)||''),
+      workUuid:String((row&&row.workUuid)||''),
+      runDay:String((row&&row.tabDay)||(row&&row.histDay)||'').slice(0,10),
+      failCol:String((row&&row.failCol)||''), errHistory:[] };
+    keys.forEach(function(k){
+      var old=m.items[k];
+      if(!old){ m.items[k]=JSON.parse(JSON.stringify(entry)); changed=true; return; }
+      old.lastAt=now; changed=true;
+      /* 首次报错原文永久锁定；后续不同报错只留痕，绝不覆盖 */
+      if(!sameErrCode(old.err, err)){
+        var hs=old.errHistory||(old.errHistory=[]);
+        if(hs.length<20 && hs.indexOf(err)<0) hs.push(err);
+      }
+      if(!old.errItems) old.errItems=[];
+      var mi=mergeErrItems(old.errItems, entry.errItems);
+      if(mi.length!==old.errItems.length){ old.errItems=mi; changed=true; }
+    });
+    if(changed){ m.at=now; storeSet(KEY_ERR_MEM,m); }
+    return true;
+  }
+  function errMemLookup(row, d, tk){
+    var m=errMemLoad(), keys=errMemKeys(row,d,tk), best=null;
+    for(var i=0;i<keys.length;i++){
+      var e=m.items[keys[i]];
+      if(!e || !e.err) continue;
+      if(!best || num(e.firstAt)<num(best.firstAt)) best=e;
+    }
+    return best;
+  }
+  function errMemSeed(){
+    if(ERR_MEM_SEEDED) return;
+    ERR_MEM_SEEDED=true;
+    try{
+      var m=errMemLoad(), now=Date.now(), changed=false;
+      (state.records||[]).forEach(function(r){
+        if(!r || !r.auto) return;
+        var err=firstErrOf(r);
+        if(!err) return;
+        var k=errMemKey(r.tenant||scopeTenant(), 'task', r.taskKey);
+        if(!k || m.items[k]) return;
+        m.items[k]={ err:err, errItems:dedupeErrItems(r.errItems||[]),
+          firstAt:num(r.firstFailAt)||num(r.createdAt)||now, lastAt:num(r.lastFailAt)||now,
+          taskName:String(r.taskName||''), taskShop:String(r.taskShop||''),
+          jobUuid:String(r.jobUuid||''), workUuid:'', runDay:String(r.runDay||'').slice(0,10),
+          failCol:String(r.failCol||''), errHistory:[] };
+        changed=true;
+      });
+      if(changed){ m.at=now; storeSet(KEY_ERR_MEM,m); }
+    }catch(e){}
   }
   /* 失败列：把「取数执行：运行失败；1、数据入库：失败」归一成「取数执行失败、数据入库失败」 */
   function failColTxt(risk){
@@ -8740,6 +8878,17 @@ OWB_CHANGELOG_END */
     var tk=row.tk||row.key;
     var cols=rowFailCols(row);
     if(!cols.length) return false;
+    errMemSeed();
+    /* ★门户恢复成功后不再保存原报错：本次没抓到原因时，先从本地永久记忆补回第一次报错 */
+    if(!row.err){
+      var mem=errMemLookup(row, d, tk);
+      if(mem && mem.err){
+        row.err=mem.err;
+        row.errItems=mergeErrItems(row.errItems||[], mem.errItems||[]);
+      }
+    }
+    /* 第一次拉到报错就永久留底，后面门户清空了也不丢 */
+    errMemRemember(row, d, tk);
     var runDay=String(archiveDay||'').slice(0,10);
     /* 本批没算出首次运行日时，先看同任务已有记录的归档日（哪怕已结案）：
        沿用最早那条，绝不因为今天新建一次运行就把失败登记到今天。 */
@@ -8762,6 +8911,8 @@ OWB_CHANGELOG_END */
     /* ★只在同一天页签内查重：绝不跨天抓前一天/后一天的记录（那会把前一天任务搬进今天） */
     /* 同一天页签内查重（每个日期页签的失败各自登记到当天） */
     var exist=autoOpen(tk, row, runDay, false, idx);
+    /* ★同一任务报了「别的错误」→ 不复用旧记录、不覆盖旧报错，另登记一条新问题 */
+    if(exist && !sameErrCode(firstErrOf(exist), row.err)) exist=null;
     if(exist){
       exist.lastFailAt=Date.now();
       var changed=false;
@@ -8795,8 +8946,9 @@ OWB_CHANGELOG_END */
         if(!exist.taskTypeManual) exist.taskType=row.planType;
         changed=true;
       }
-      /* 拿到了更具体的失败原因 → 补进记录 */
-      if(row.err && exist.err!==row.err){ exist.err=row.err; changed=true; }
+      /* ★首次拉到的报错永久保留：只给「原本没原因」的老记录补录一次，之后绝不覆盖 */
+      if(row.err && !exist.err){ exist.err=row.err; exist.firstErr=row.err; changed=true; }
+      else if(row.err && !exist.firstErr){ exist.firstErr=row.err; changed=true; }
       if(row.errItems && row.errItems.length){
         var mergedEI=mergeErrItems(exist.errItems,row.errItems);
         if(mergedEI.length!==(exist.errItems||[]).length){ exist.errItems=mergedEI; changed=true; }
@@ -8812,14 +8964,28 @@ OWB_CHANGELOG_END */
        限定同一天，避免拿前几天结案的记录把今天的新失败吞掉。 */
     var prev=autoAny(tk, runDay, row.name, false, idx);
     if(prev && prev.resolvedAt && (Date.now()-prev.resolvedAt)<30*60*1000){
-      prev.status='处理中'; prev.note=''; prev.resolvedAt=0; prev.closedBySuccess=0;
-      if(prev.risk0) prev.risk=prev.risk0;
-      if(row.err) prev.err=row.err;
-      prev.lastFailAt=Date.now(); prev.reopen=(prev.reopen||0)+1;
-      saveRecordsSoon();
-      state.monitor.fails=(state.monitor.fails||[]).slice(0,19);
-      state.monitor.fails.unshift({ t:nowTime(), name:(row.name||'')+(row.shop?('· '+row.shop):''), col:cols.join('+')+' 复发', ok:false });
-      return false;
+      /* ★同一个错误复发：旧记录保持「已处理」、首次报错原样保留，不重开也不覆盖 */
+      if(row.err && sameErrCode(firstErrOf(prev), row.err)){
+        prev.lastFailAt=Date.now(); prev.reoccur=(prev.reoccur||0)+1;
+        saveRecordsSoon();
+        return false;
+      }
+      /* 报了别的错误 → 不复用旧记录，往下新登记一条 */
+      prev=null;
+    }
+    /* ★已结案的历史报错不消失：同任务若再次报的是同一个错误，不新建重复记录、
+       也不把「已处理」改回「处理中」；只有报别的错误才往下登记新的一条。 */
+    var cand=idx ? idxCandidates(idx, tk, row.name) : (state.records||[]).slice().reverse();
+    for(var ci=0;ci<cand.length;ci++){
+      var h=cand[ci];
+      if(!h || !h.auto || !loginScope(h) || !stResolved(h.status)) continue;
+      if(h.taskKey!==tk && String(h.taskName||'').trim()!==String(row.name||'').trim()) continue;
+      if(!row.err) continue;   /* 没有可比对的错误原文时，不靠猜测吞掉新失败 */
+      if(sameErrCode(firstErrOf(h), row.err)){
+        h.lastFailAt=Date.now(); h.reoccur=(h.reoccur||0)+1;
+        saveRecordsSoon();
+        return false;
+      }
     }
     var now=new Date();
     /* 客户 = 当前门户；绝不从旧记录里兜底（那就是切换门户后串味的根源） */
@@ -8831,10 +8997,12 @@ OWB_CHANGELOG_END */
       hours:String(randHandleHours()), status:'处理中',
       category:(cols.indexOf('取数执行')>=0?'连接器异常':'平台异常'),
       risk:'取数执行：'+(row.ftxt||'-')+'；数据入库：'+(row.stxt||'-'),
-      err:row.err||'', errItems:dedupeErrItems(row.errItems||[]),
+      err:row.err||'', firstErr:row.err||'',
+      errHistory:row.err?[{at:now.getTime(), err:row.err}]:[],
+      errItems:dedupeErrItems(row.errItems||[]),
       createdAt:now.getTime(),
       auto:true, taskKey:tk, taskName:row.name||'', taskShop:row.shop||'',
-      jobUuid:row.jobUuid||'', planType:row.planType||'',
+      jobUuid:row.jobUuid||'', workUuid:row.workUuid||'', planType:row.planType||'',
       runDay:runDay, tabDay:String(row.tabDay||row.histDay||'').slice(0,10)||runDay,
       failCol:col, firstFailAt:now.getTime(), lastFailAt:now.getTime()
     };
@@ -8860,10 +9028,9 @@ OWB_CHANGELOG_END */
       var arr=[];
       for(var i=0;i<ei.length;i++){ var w=String((ei[i]&&ei[i].why)||'').trim(); if(w) arr.push(w); }
       var s=arr.length?arr.sort().join('|'):(errReason(r.err)||String(r.risk0||r.risk||'').trim());
-      return String(s)
+      return errCore(String(s)
         .replace(/[（(]\s*20\d{2}[-/.年]\d{1,2}[-/.月]\d{1,2}日?\s*(?:[~～至\-—]\s*20?\d{2}[-/.年]\d{1,2}[-/.月]\d{1,2}日?)?\s*[）)]/g,'')
-        .replace(/（\d{4}-\d{2}-\d{2}[^）]*）/g,'')
-        .replace(/\s+/g,'').slice(0,180);
+        .replace(/（\d{4}-\d{2}-\d{2}[^）]*）/g,'')) || String(s).replace(/\s+/g,'').slice(0,180);
     }
     (state.records||[]).forEach(function(r){
       if(!r || !r.auto || r.edited || stResolved(r.status) || !loginScope(r)) return;
@@ -8888,7 +9055,12 @@ OWB_CHANGELOG_END */
         var dup=arr[i], sb=String(dup.taskShop||'').trim();
         if(sa && sb && sa!==sb && sa.indexOf(sb)<0 && sb.indexOf(sa)<0) continue;
         keep.errItems=mergeErrItems(keep.errItems,dup.errItems);
-        if(!keep.err && dup.err) keep.err=dup.err;
+        /* 首次报错原文永久保留：只给空记录补录，且把不同错误留进 errHistory */
+        if(!keep.err && dup.err){ keep.err=dup.err; keep.firstErr=dup.err; }
+        else if(dup.err && !sameErrCode(firstErrOf(keep), dup.err)){
+          var kh=keep.errHistory||(keep.errHistory=[]);
+          if(kh.length<20 && kh.indexOf(dup.err)<0) kh.push(dup.err);
+        }
         keep.lastFailAt=Math.max(num(keep.lastFailAt),num(dup.lastFailAt));
         var kd=String(keep.runDay||'').slice(0,10), dd=String(dup.runDay||'').slice(0,10);
         if(dd && kd && dd<kd) keep.runDay=dd;
@@ -8936,19 +9108,37 @@ OWB_CHANGELOG_END */
         if(ms>latest2){ latest2=ms; r=x; }
       });
     }
-    if(!r) return false;
+    /* ★同一任务可能保留了多条不同错误的问题：恢复成功时全部结案，
+       每条的原报错(firstErr/err/errItems)一律不动，只改状态与恢复说明。 */
+    var targets=[];
+    if(r) targets.push(r);
+    var day3=dOverride||rowDay(row), nm3=String(row.name||'').trim();
+    var pool=idx ? idxCandidates(idx, tk, nm3) : (state.records||[]).slice().reverse();
+    pool.forEach(function(x){
+      if(!x || !x.auto || !loginScope(x) || stResolved(x.status) || targets.indexOf(x)>=0) return;
+      if(x.taskKey!==tk && !(nm3 && String(x.taskName||'').trim()===nm3)) return;
+      var rd=String(x.runDay||'').slice(0,10);
+      if(rd && day3 && rd>day3) return;
+      if(strictSameDay && dOverride && rd && rd!==dOverride) return;
+      targets.push(x);
+    });
+    if(!targets.length) return false;
     /* 两列都成功才算恢复：只有一列成功、另一列还没出结果，保持「处理中」 */
     var done;
     if(row.merged) done=okTxt(row.ftxt);
     else done=okTxt(row.ftxt) && okTxt(row.stxt);
     if(!done) return false;
-    r.status='已处理';
-    r.resolvedAt=Date.now();
-    r.closedBySuccess=1;   /* 由两列成功真正结案；后续新一轮待运行/运行中不重开已解决的问题 */
-    r.note='已恢复：'+dayOf(Date.now())+' '+nowTime()+'（自动结案）';
-    r.risk=(r.risk0||r.risk||'')+'；已于 '+dayOf(Date.now())+' '+nowTime()+' 恢复成功';
+    var ts=dayOf(Date.now())+' '+nowTime();
+    targets.forEach(function(rec){
+      rec.status='已处理';
+      rec.resolvedAt=Date.now();
+      rec.closedBySuccess=1;   /* 由两列成功真正结案；后续新一轮待运行/运行中不重开已解决的问题 */
+      rec.note='已恢复：'+ts+'（自动结案）';
+      /* ★原报错与明细原样保留：门户恢复后虽不再返回报错，历史原因仍在 */
+      rec.risk=(rec.risk0||rec.risk||'')+'；已于 '+ts+' 恢复成功';
+    });
     saveRecordsSoon();
-    state.monitor.resolved=(state.monitor.resolved||0)+1;
+    state.monitor.resolved=(state.monitor.resolved||0)+targets.length;
     state.monitor.fails=(state.monitor.fails||[]).slice(0,19);
     state.monitor.fails.unshift({ t:nowTime(), name:(row.name||'')+(row.shop?('· '+row.shop):''), col:'已恢复', ok:true });
     return true;
